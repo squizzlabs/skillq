@@ -58,8 +58,8 @@ const SHARE_SECTION_KEYS = {
 	jumpClones: 'jumpClones',
 	notes: 'notes'
 };
-let githubhash = "7fb1079";
-const staticCacheHash = window.location.hostname === 'localhost' ? Date.now() : '7fb1079';
+let githubhash = "7697518";
+const staticCacheHash = window.location.hostname === 'localhost' ? Date.now() : '7697518';
 let layoutMode = 'restricted';
 let themeMode = 'dark';
 
@@ -4180,27 +4180,24 @@ async function getOrderedCharactersForNavbar(characters) {
 }
 
 async function loadCharacterSummariesFromCache(characters) {
-	const summaries = [];
-	for (const char of characters) {
+	return Promise.all(characters.map(async (char) => {
 		const characterId = String(char.character_id);
-		const cached = await cacheGetCharacterData(`summary:${characterId}`);
-		const summary = cached || {
+		const [common, overview] = await Promise.all([
+			cacheGetCharacterData(`common:${characterId}`),
+			cacheGetCharacterData(`overview:${characterId}`)
+		]);
+		return {
 			character: {
+				...common?.character,
 				character_id: characterId,
-				name: char.name,
-				balance: 0,
-				skillPoints: 0
+				name: common?.character?.name || char.name,
+				balance: Number(common?.character?.balance || 0),
+				skillPoints: Number(overview?.totalSP || 0)
 			},
-			training: null,
-			updatedAt: 0
+			training: getOverviewTraining(overview),
+			updatedAt: Math.max(Number(common?.updatedAt || 0), Number(overview?.updatedAt || 0))
 		};
-
-		summary.character.name = summary.character.name || char.name;
-
-		summaries.push(summary);
-	}
-
-	return summaries;
+	}));
 }
 
 async function loadCharacterPageDataFromCache(characterId, tab) {
@@ -4223,6 +4220,8 @@ async function loadCharacterPageDataFromCache(characterId, tab) {
 	if (!data.message) {
 		data.message = null;
 	}
+	const overviewCached = await cacheGetCharacterData(`overview:${characterId}`);
+	data.training = getOverviewTraining(overviewCached);
 	let latestUpdatedAt = Number(data.updatedAt || 0);
 	if (tab === 'notes') {
 		const noteRecord = await getCharacterNoteRecord(characterId);
@@ -4232,10 +4231,6 @@ async function loadCharacterPageDataFromCache(characterId, tab) {
 	}
 
 	if (tab === 'wallet') {
-		if (Number(data?.training?.trainingEndMs || 0) > 0 && Number(data.training.trainingEndMs) <= Date.now()) {
-			const overviewCached = await cacheGetCharacterData(`overview:${characterId}`);
-			applyOverviewTrainingToCommonData(data, overviewCached?.queue || []);
-		}
 		const walletCached = await cacheGetCharacterData(`wallet:${characterId}`);
 		data.wallet = walletCached?.rows || [];
 		latestUpdatedAt = Math.max(latestUpdatedAt, Number(walletCached?.updatedAt || 0));
@@ -4244,10 +4239,6 @@ async function loadCharacterPageDataFromCache(characterId, tab) {
 	}
 
 	if (tab === 'train' || tab === 'clones') {
-		if (Number(data?.training?.trainingEndMs || 0) > 0 && Number(data.training.trainingEndMs) <= Date.now()) {
-			const overviewCached = await cacheGetCharacterData(`overview:${characterId}`);
-			applyOverviewTrainingToCommonData(data, overviewCached?.queue || []);
-		}
 		const trainData = (await cacheGetCharacterData(getTrainCacheKey(characterId))) || { clones: [], implants: [], suggestions: [], optimize: null, injectorEstimate: null, updatedAt: 0 };
 		if (tab === 'clones') {
 			data.clones = trainData.clones || [];
@@ -4262,20 +4253,13 @@ async function loadCharacterPageDataFromCache(characterId, tab) {
 		return data;
 	}
 
-	const skillsData = (await cacheGetCharacterData(`overview:${characterId}`)) || {
+	const skillsData = overviewCached || {
 		queue: [],
 		skills: [],
 		totalSP: 0,
 		unallocatedSP: 0,
 		updatedAt: 0
 	};
-	if (data.training?.typeName && !Number(data.training?.level || 0)) {
-		const queuedLevel = Number(skillsData?.queue?.[0]?.level || 0);
-		if (queuedLevel > 0) {
-			data.training.level = queuedLevel;
-		}
-	}
-	applyOverviewTrainingToCommonData(data, skillsData.queue || []);
 	data.queue = skillsData.queue;
 	data.skills = skillsData.skills;
 	data.totalSP = skillsData.totalSP;
@@ -4289,26 +4273,28 @@ function initBackgroundRefresh() {
 	if (backgroundRefreshInitialized) return;
 	backgroundRefreshInitialized = true;
 
-	console.log('Initializing background character summary refresh');
-	refreshCharacterSummariesInBackground();
+	console.log('Initializing background character refresh');
+	refreshCharactersInBackground();
 }	
 
-async function refreshCharacterSummariesInBackground() {
+async function refreshCharactersInBackground() {
 	try {
 		const shouldPreloadPageData = await shouldRunScheduledRefresh();
 		const characters = await window.esi.getLoggedInCharacters();
 		await Promise.all(characters.map(async (char) => {
 			const characterId = String(char.character_id);
-			await refreshCharacterSummaryInBackground(characterId, char.name);
 			if (shouldPreloadPageData || await isCharacterPageDataMissing(characterId)) {
 				await refreshCharacterPageInBackground(characterId);
+			} else {
+				// Refresh the records shared by the dashboard and character page.
+				await refreshCharacterPageInBackground(characterId, 'overview');
 			}
 		}));
 		if (shouldPreloadPageData) {
 			await cacheSetCharacterData(LAST_BACKGROUND_REFRESH_KEY, { updatedAt: Date.now() });
 		}
 	} finally {
-		setTimeout(refreshCharacterSummariesInBackground, BACKGROUND_REFRESH_JOB_INTERVAL_MS);
+		setTimeout(refreshCharactersInBackground, BACKGROUND_REFRESH_JOB_INTERVAL_MS);
 	}
 }
 
@@ -4319,244 +4305,47 @@ async function isCharacterPageDataMissing(characterId) {
 		cacheGetCharacterData(getTrainCacheKey(characterId)),
 		cacheGetCharacterData(`overview:${characterId}`)
 	]);
-	const missingTrainOptimize = Boolean(train)
-		&& Array.isArray(train?.suggestions)
-		&& train.suggestions.length > 0
-		&& !Object.prototype.hasOwnProperty.call(train || {}, 'optimize');
-	const missingTrainClones = Boolean(train)
-		&& !Object.prototype.hasOwnProperty.call(train || {}, 'clones');
-	return !common || !wallet || !train || !overview || missingTrainOptimize || missingTrainClones;
-}
-
-async function refreshCharacterSummaryInBackground(characterId, characterName) {
-	const summaryKey = `summary:${characterId}`;
-	const cachedSummary = await cacheGetCharacterData(summaryKey);
-	const cachedSummaryTrainingEndMs = Number(cachedSummary?.training?.trainingEndMs || 0);
-	const cachedLastTrainingEndMs = Math.max(
-		Number(cachedSummary?.training?.lastTrainingEndMs || 0),
-		cachedSummaryTrainingEndMs > 0 && cachedSummaryTrainingEndMs <= Date.now() ? cachedSummaryTrainingEndMs : 0
-	);
-	const missingTrainingLevel = Boolean(cachedSummary?.training?.typeName)
-		&& !Number(cachedSummary?.training?.level || 0);
-	const missingCharacterBoosterFlag = Boolean(cachedSummary?.training?.typeName)
-		&& !Object.prototype.hasOwnProperty.call(cachedSummary?.training || {}, 'hasCharacterBooster');
-	const finishedTraining = hasTrainingCompleted(cachedSummary?.training);
-	if (!(await shouldRefreshCharacterData(summaryKey)) && !missingTrainingLevel && !missingCharacterBoosterFlag && !finishedTraining) {
-		return;
-	}
-
-	console.log('Refreshing background summary for', characterName);
-	try {
-		const [balance, skills, queue, attr, implants, char] = await Promise.all([
-			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/wallet`, characterId),
-			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/skills`, characterId),
-			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/skillqueue`, characterId),
-			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/attributes`, characterId),
-			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/implants`, characterId),
-			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}`, characterId)
-		]);
-		const implantInfos = await Promise.all((implants || []).map((typeId) => getTypeInfo(typeId)));
-		const implantByAttribute = buildAttributeImplantMap(implantInfos);
-		const corporationId = char?.corporation_id ? String(char.corporation_id) : null;
-		const allianceId = char?.alliance_id ? String(char.alliance_id) : null;
-		if (corporationId) {
-			const corporation = await getCorporationInfo(corporationId);
-			char.corporation_name = corporation?.name || null;
-		}
-		if (allianceId) {
-			const alliance = await getAllianceInfo(allianceId);
-			char.alliance_name = alliance?.name || null;
-		}
-
-		let training = null;
-		if (Array.isArray(queue) && queue.length > 0) {
-			const now = Date.now();
-			const activeQueueRow = queue.find((row) => {
-				const startMs = row?.start_date ? Date.parse(row.start_date) : 0;
-				const endMs = row?.finish_date ? Date.parse(row.finish_date) : 0;
-				return startMs > 0 && endMs > now && startMs <= now;
-			});
-			const active = activeQueueRow || pickCurrentOrNextQueueRow(queue);
-			const typeInfos = new Map(await Promise.all(
-				queue.map(async (row) => [Number(row?.skill_id || 0), await getTypeInfo(row?.skill_id)])
-			));
-			const inferredAttributeOffset = inferGlobalAttributeOffset(queue, typeInfos, attr);
-			const baselineAttributes = subtractGlobalAttributeOffset(attr, inferredAttributeOffset);
-			const hasCharacterBooster = inferredAttributeOffset > 0 || await inferQueueHasBooster(queue, baselineAttributes, typeInfos);
-			const queueEmptyMs = Math.max(0, ...queue.map((row) => (row?.finish_date ? (Date.parse(row.finish_date) || 0) : 0)));
-			const latestQueueTrainingEndMs = Math.max(0, ...queue.map((row) => {
-				const endMs = row?.finish_date ? (Date.parse(row.finish_date) || 0) : 0;
-				return endMs > 0 && endMs <= now ? endMs : 0;
-			}));
-			const lastTrainingEndMs = Math.max(cachedLastTrainingEndMs, latestQueueTrainingEndMs);
-			if (active) {
-				const typeInfo = await getTypeInfo(active?.skill_id);
-				const trainingRate = getQueueRowTrainingRateContext(active, typeInfo, baselineAttributes);
-				const trainingStartMs = active?.start_date ? (Date.parse(active.start_date) || 0) : 0;
-				const trainingEndMs = active?.finish_date ? (Date.parse(active.finish_date) || 0) : 0;
-				const isCurrentlyTraining = trainingStartMs > 0 && trainingEndMs > now && trainingStartMs <= now;
-				training = {
-					typeName: typeInfo?.name || null,
-					level: Number(active?.finished_level || 0),
-					trainingStartMs,
-					trainingEndMs,
-					queueEmptyMs,
-					isCurrentlyTraining,
-					lastTrainingEndMs,
-					hasTrainingBooster: trainingRate.hasTrainingBooster || (isCurrentlyTraining && hasCharacterBooster),
-					hasCharacterBooster
-				};
-			} else if (lastTrainingEndMs > 0) {
-				training = {
-					typeName: null,
-					level: 0,
-					trainingStartMs: 0,
-					trainingEndMs: 0,
-					queueEmptyMs,
-					isCurrentlyTraining: false,
-					lastTrainingEndMs,
-					hasTrainingBooster: false,
-					hasCharacterBooster
-				};
-			}
-		} else if (cachedLastTrainingEndMs > 0) {
-			training = {
-				typeName: null,
-				level: 0,
-				trainingStartMs: 0,
-				trainingEndMs: 0,
-				queueEmptyMs: 0,
-				isCurrentlyTraining: false,
-				lastTrainingEndMs: cachedLastTrainingEndMs,
-				hasTrainingBooster: false,
-				hasCharacterBooster: false
-			};
-		}
-
-		await cacheSetCharacterData(`summary:${characterId}`, {
-			character: {
-				character_id: characterId,
-				name: characterName,
-				balance: Number(balance || 0),
-				skillPoints: Number(skills?.total_sp || 0)
-			},
-			training,
-			updatedAt: Date.now()
-		}) || await cacheTouchCharacterData(`summary:${characterId}`);
-	} catch (err) {
-		if (await handleCharacterRefreshTokenError(err, characterId)) {
-			return;
-		}
-		console.warn(`Background summary refresh failed for ${characterId}`, err);
-	}
+	return !common || !wallet || !train || !overview;
 }
 
 async function refreshCharacterPageInBackground(characterId, tab) {
-	const commonKey = `common:${characterId}`;
-	const cachedCommon = await cacheGetCharacterData(commonKey);
-	const cachedCommonTrainingEndMs = Number(cachedCommon?.training?.trainingEndMs || 0);
-	const cachedCommonLastTrainingEndMs = Math.max(
-		Number(cachedCommon?.training?.lastTrainingEndMs || 0),
-		cachedCommonTrainingEndMs > 0 && cachedCommonTrainingEndMs <= Date.now() ? cachedCommonTrainingEndMs : 0
-	);
-	const cachedOverview = await cacheGetCharacterData(`overview:${characterId}`);
-	const cachedTrain = await cacheGetCharacterData(getTrainCacheKey(characterId));
-	const missingTrainingLevel = Boolean(cachedCommon?.training?.typeName)
-		&& !Number(cachedCommon?.training?.level || 0);
-	const missingTrainingBoosterFlag = Boolean(cachedCommon?.training?.typeName)
-		&& !Object.prototype.hasOwnProperty.call(cachedCommon?.training || {}, 'hasTrainingBooster');
-	const missingCharacterBoosterFlag = Boolean(cachedCommon?.training?.typeName)
-		&& !Object.prototype.hasOwnProperty.call(cachedCommon?.training || {}, 'hasCharacterBooster');
-	const overviewMissingBoosterFlagShape = Array.isArray(cachedOverview?.queue)
-		&& cachedOverview.queue.some((row) => !Object.prototype.hasOwnProperty.call(row || {}, 'hasTrainingBooster'));
-	const overviewNeedsBoosterRecalc = Boolean(cachedCommon?.training?.hasCharacterBooster)
-		&& Array.isArray(cachedOverview?.queue)
-		&& cachedOverview.queue.length > 0
-		&& !cachedOverview.queue.some((row) => Boolean(row?.hasTrainingBooster));
-	const missingOverviewBoosterFlags = overviewMissingBoosterFlagShape || overviewNeedsBoosterRecalc;
-	const missingTrainOptimize = Array.isArray(cachedTrain?.suggestions)
-		&& cachedTrain.suggestions.length > 0
-		&& !Object.prototype.hasOwnProperty.call(cachedTrain || {}, 'optimize');
-	const missingTrainClones = Boolean(cachedTrain)
-		&& !Object.prototype.hasOwnProperty.call(cachedTrain || {}, 'clones');
-	const finishedTraining = hasTrainingCompleted(cachedCommon?.training);
-	const shouldRefreshCommon = await shouldRefreshCharacterData(commonKey);
-	const shouldRefreshWallet = await shouldRefreshCharacterData(`wallet:${characterId}`);
-	const shouldRefreshTrain = await shouldRefreshCharacterData(getTrainCacheKey(characterId));
-	const shouldRefreshOverview = await shouldRefreshCharacterData(`overview:${characterId}`);
-	if (!shouldRefreshCommon && !missingTrainingLevel && !missingTrainingBoosterFlag && !missingCharacterBoosterFlag && !missingOverviewBoosterFlags && !missingTrainOptimize && !missingTrainClones && !finishedTraining) {
-		if (tab === 'wallet' && !shouldRefreshWallet) return;
-		if (tab === 'train' && !shouldRefreshTrain) return;
-		if (tab === 'clones' && !shouldRefreshTrain) return;
-		if (tab === 'overview' && !shouldRefreshOverview) return;
-		if (tab == null && !shouldRefreshWallet && !shouldRefreshTrain && !shouldRefreshOverview) return;
-	}
-
 	try {
-		if (missingTrainingLevel || missingTrainingBoosterFlag || missingCharacterBoosterFlag || missingOverviewBoosterFlags || finishedTraining || shouldRefreshCommon) {
-			const common = await fetchCharacterCommonData(characterId, cachedCommonLastTrainingEndMs);
-			common.message = null;
+		const commonKey = `common:${characterId}`;
+		if (await shouldRefreshCharacterData(commonKey)) {
+			const common = await fetchCharacterCommonData(characterId);
 			common.updatedAt = Date.now();
 			await cacheSetCharacterData(commonKey, common) || await cacheTouchCharacterData(commonKey);
 		}
 
-		if (tab === 'wallet') {
-			if (!shouldRefreshWallet) return;
-			const wallet = await fetchWalletRows(characterId);
-			await cacheSetCharacterData(`wallet:${characterId}`, { rows: wallet, updatedAt: Date.now() })
-				|| await cacheTouchCharacterData(`wallet:${characterId}`);
-			return;
+		const walletKey = `wallet:${characterId}`;
+		if ((tab == null || tab === 'wallet') && await shouldRefreshCharacterData(walletKey)) {
+			const rows = await fetchWalletRows(characterId);
+			await cacheSetCharacterData(walletKey, { rows, updatedAt: Date.now() }) || await cacheTouchCharacterData(walletKey);
 		}
 
-		if (tab === 'train') {
-			if (!shouldRefreshTrain && !missingTrainOptimize && !missingTrainClones) return;
-			const train = await fetchTrainingSuggestions(characterId);
-			train.updatedAt = Date.now();
-			await cacheSetCharacterData(getTrainCacheKey(characterId), train)
-				|| await cacheTouchCharacterData(getTrainCacheKey(characterId));
-			return;
+		if (tab == null || tab === 'train' || tab === 'clones') {
+			const trainKey = getTrainCacheKey(characterId);
+			if (await shouldRefreshCharacterData(trainKey)) {
+				const train = await fetchTrainingSuggestions(characterId);
+				train.updatedAt = Date.now();
+				await cacheSetCharacterData(trainKey, train) || await cacheTouchCharacterData(trainKey);
+			}
 		}
 
-		if (tab === 'clones') {
-			if (!shouldRefreshTrain && !missingTrainClones) return;
-			const train = await fetchTrainingSuggestions(characterId);
-			train.updatedAt = Date.now();
-			await cacheSetCharacterData(getTrainCacheKey(characterId), train)
-				|| await cacheTouchCharacterData(getTrainCacheKey(characterId));
-			return;
-		}
-
-		if (tab === 'overview') {
-			if (!shouldRefreshOverview && !missingOverviewBoosterFlags) return;
+		// Every character tab displays training from this queue.
+		const overviewKey = `overview:${characterId}`;
+		const cachedOverview = await cacheGetCharacterData(overviewKey);
+		const finishedTraining = (cachedOverview?.queue || []).some((row) => {
+			const endMs = row.endDate ? Date.parse(row.endDate) : 0;
+			return endMs > Number(cachedOverview.updatedAt || 0) && endMs <= Date.now();
+		});
+		if (finishedTraining || await shouldRefreshCharacterData(overviewKey)) {
 			const overview = await fetchSkillsOverview(characterId);
 			overview.updatedAt = Date.now();
-			await cacheSetCharacterData(`overview:${characterId}`, overview)
-				|| await cacheTouchCharacterData(`overview:${characterId}`);
-			return;
+			await cacheSetCharacterData(overviewKey, overview) || await cacheTouchCharacterData(overviewKey);
 		}
-
-		if (shouldRefreshWallet) {
-			const wallet = await fetchWalletRows(characterId);
-			await cacheSetCharacterData(`wallet:${characterId}`, { rows: wallet, updatedAt: Date.now() })
-				|| await cacheTouchCharacterData(`wallet:${characterId}`);
-		}
-
-		if (shouldRefreshTrain || missingTrainOptimize || missingTrainClones) {
-			const train = await fetchTrainingSuggestions(characterId);
-			train.updatedAt = Date.now();
-			await cacheSetCharacterData(getTrainCacheKey(characterId), train)
-				|| await cacheTouchCharacterData(getTrainCacheKey(characterId));
-		}
-
-		if (!shouldRefreshOverview && !missingOverviewBoosterFlags) return;
-		const overview = await fetchSkillsOverview(characterId);
-		overview.updatedAt = Date.now();
-		await cacheSetCharacterData(`overview:${characterId}`, overview)
-			|| await cacheTouchCharacterData(`overview:${characterId}`);
 	} catch (err) {
-		if (await handleCharacterRefreshTokenError(err, characterId)) {
-			return;
-		}
+		if (await handleCharacterRefreshTokenError(err, characterId)) return;
 		console.warn(`Background page refresh failed for ${characterId}`, err);
 	}
 }
@@ -4636,15 +4425,14 @@ function shouldRerenderCurrentRouteForKey(key) {
 
 	const route = parseRoute(window.location.pathname);
 	if (route.name === 'home' || route.name === 'manage') {
-		return key.startsWith('summary:');
+		return key.startsWith('common:') || key.startsWith('overview:');
 	}
 
 	if (route.name === 'char') {
 		const renderedCharacterId = document.querySelector('#char-view-root .sq-char-view[data-character-id]')?.dataset?.characterId
 			|| String(window.esi?.whoami?.character_id || '');
 		if (!renderedCharacterId) return true;
-		return key.startsWith(`summary:${renderedCharacterId}`)
-			|| key.startsWith(`common:${renderedCharacterId}`)
+		return key.startsWith(`common:${renderedCharacterId}`)
 			|| key.startsWith(`overview:${renderedCharacterId}`)
 			|| key.startsWith(`wallet:${renderedCharacterId}`)
 			|| key.startsWith(`${TRAIN_CACHE_KEY_PREFIX}:${renderedCharacterId}`)
@@ -4721,103 +4509,21 @@ async function shouldRefreshCharacterData(key) {
 	return !last || (Date.now() - last) >= CHARACTER_DATA_REFRESH_INTERVAL_MS;
 }
 
-async function fetchCharacterCommonData(characterId, fallbackLastTrainingEndMs = 0) {
+async function fetchCharacterCommonData(characterId) {
 	try {
-		const [charInfo, balance, queue, history, attributes, implants] = await Promise.all([
+		const [charInfo, balance, history] = await Promise.all([
 			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}`, characterId),
 			fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/wallet`, characterId),
-			fallbackUnlessCharacterRefreshTokenError(
-				fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/skillqueue`, characterId),
-				[],
-				characterId
-			),
-			fetchLatestCharacterJson(`${ESI_BASE}/characters/${characterId}/corporationhistory`).catch(() => []),
-			fallbackUnlessCharacterRefreshTokenError(
-				fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/attributes`, characterId),
-				null,
-				characterId
-			),
-			fallbackUnlessCharacterRefreshTokenError(
-				fetchLatestCharacterAuthJson(`${ESI_BASE}/characters/${characterId}/implants`, characterId),
-				[],
-				characterId
-			)
+			fetchLatestCharacterJson(`${ESI_BASE}/characters/${characterId}/corporationhistory`).catch(() => [])
 		]);
-
-		const implantInfos = await Promise.all((implants || []).map((typeId) => getTypeInfo(typeId)));
-		buildAttributeImplantMap(implantInfos);
 
 		const [corporation, alliance] = await Promise.all([
 			charInfo?.corporation_id ? getCorporationInfo(charInfo.corporation_id) : null,
 			charInfo?.alliance_id ? getAllianceInfo(charInfo.alliance_id) : null
 		]);
 
-		let training = null;
 		const currentCorpHistory = findCurrentCorporationHistoryEntry(history, charInfo?.corporation_id);
 		const corporationJoinDate = currentCorpHistory?.start_date || currentCorpHistory?.record_start_date || '';
-		if (Array.isArray(queue) && queue.length > 0) {
-			const now = Date.now();
-			const activeQueueRow = queue.find((row) => {
-				const startMs = row?.start_date ? Date.parse(row.start_date) : 0;
-				const endMs = row?.finish_date ? Date.parse(row.finish_date) : 0;
-				return startMs > 0 && endMs > now && startMs <= now;
-			});
-			const active = activeQueueRow || pickCurrentOrNextQueueRow(queue);
-			const typeInfos = new Map(await Promise.all(
-				queue.map(async (row) => [Number(row?.skill_id || 0), await getTypeInfo(row?.skill_id)])
-			));
-			const inferredAttributeOffset = inferGlobalAttributeOffset(queue, typeInfos, attributes);
-			const baselineAttributes = subtractGlobalAttributeOffset(attributes, inferredAttributeOffset);
-			const hasCharacterBooster = inferredAttributeOffset > 0 || await inferQueueHasBooster(queue, baselineAttributes, typeInfos);
-			const queueEmptyMs = Math.max(0, ...queue.map((row) => (row?.finish_date ? (Date.parse(row.finish_date) || 0) : 0)));
-			const latestQueueTrainingEndMs = Math.max(0, ...queue.map((row) => {
-				const endMs = row?.finish_date ? (Date.parse(row.finish_date) || 0) : 0;
-				return endMs > 0 && endMs <= now ? endMs : 0;
-			}));
-			const lastTrainingEndMs = Math.max(Number(fallbackLastTrainingEndMs || 0), latestQueueTrainingEndMs);
-			if (active) {
-				const typeInfo = await getTypeInfo(active.skill_id);
-				const trainingRate = getQueueRowTrainingRateContext(active, typeInfo, baselineAttributes);
-				const activeStartMs = active?.start_date ? (Date.parse(active.start_date) || 0) : 0;
-				const activeEndMs = active?.finish_date ? (Date.parse(active.finish_date) || 0) : 0;
-				const isCurrentlyTraining = activeStartMs > 0 && activeEndMs > now && activeStartMs <= now;
-				training = {
-					typeName: typeInfo?.name || `Skill ${active.skill_id}`,
-					level: Number(active.finished_level || 0),
-					trainingStartMs: activeStartMs,
-					trainingEndMs: activeEndMs,
-					queueEmptyMs,
-					isCurrentlyTraining,
-					lastTrainingEndMs,
-					hasTrainingBooster: trainingRate.hasTrainingBooster || (isCurrentlyTraining && hasCharacterBooster),
-					hasCharacterBooster
-				};
-			} else if (lastTrainingEndMs > 0) {
-				training = {
-					typeName: null,
-					level: 0,
-					trainingStartMs: 0,
-					trainingEndMs: 0,
-					queueEmptyMs,
-					isCurrentlyTraining: false,
-					lastTrainingEndMs,
-					hasTrainingBooster: false,
-					hasCharacterBooster
-				};
-			}
-		} else if (Number(fallbackLastTrainingEndMs || 0) > 0) {
-			training = {
-				typeName: null,
-				level: 0,
-				trainingStartMs: 0,
-				trainingEndMs: 0,
-				queueEmptyMs: 0,
-				isCurrentlyTraining: false,
-				lastTrainingEndMs: Number(fallbackLastTrainingEndMs || 0),
-				hasTrainingBooster: false,
-				hasCharacterBooster: false
-			};
-		}
 
 		return {
 			character: {
@@ -4830,7 +4536,6 @@ async function fetchCharacterCommonData(characterId, fallbackLastTrainingEndMs =
 			corporation: corporation ? { corporation_id: charInfo.corporation_id, name: corporation.name } : null,
 			alliance: alliance ? { alliance_id: charInfo.alliance_id, name: alliance.name } : null,
 			corporationJoinDate,
-			training,
 			message: null
 		};
 	} catch (err) {
@@ -4978,7 +4683,16 @@ async function fetchSkillsOverview(characterId) {
 			};
 		}).sort((a, b) => (a.groupName || '').localeCompare(b.groupName || '') || a.typeName.localeCompare(b.typeName));
 
+		const previousOverview = await cacheGetCharacterData(`overview:${characterId}`);
+		const lastTrainingEndMs = Math.max(
+			Number(previousOverview?.lastTrainingEndMs || 0),
+			...[...(previousOverview?.queue || []), ...queueRows].map((row) => {
+				const endMs = row.endDate ? Date.parse(row.endDate) : 0;
+				return endMs > 0 && endMs <= now ? endMs : 0;
+			})
+		);
 		return {
+			lastTrainingEndMs,
 			queue: queueRows,
 			skills: skillRows,
 			totalSP: Number(skillsResponse?.total_sp || 0),
@@ -5046,51 +4760,24 @@ function pickCurrentOrNextOverviewQueueEntry(queueRows) {
 		})[0] || null;
 }
 
-function hasTrainingCompleted(training) {
-	const endMs = Number(training?.trainingEndMs || 0);
-	return endMs > 0 && endMs <= Date.now();
-}
-
-function applyOverviewTrainingToCommonData(data, queueRows) {
-	const rows = queueRows || [];
+function getOverviewTraining(overview) {
+	if (!overview) return null;
+	const rows = overview.queue || [];
 	const now = Date.now();
-	const nextEntry = pickCurrentOrNextOverviewQueueEntry(rows);
-	const queueEmptyMs = Math.max(0, ...rows.map((row) => (row?.endDate ? (Date.parse(row.endDate) || 0) : 0)));
-	const hasCharacterBooster = rows.some((row) => Boolean(row?.hasCharacterBooster || row?.hasTrainingBooster));
-	const latestQueueTrainingEndMs = Math.max(0, ...rows.map((row) => {
-		const endMs = row?.endDate ? (Date.parse(row.endDate) || 0) : 0;
-		return endMs > 0 && endMs <= now ? endMs : 0;
-	}));
-	const lastTrainingEndMs = Math.max(Number(data?.training?.lastTrainingEndMs || 0), latestQueueTrainingEndMs);
-
-	if (!nextEntry) {
-		if (lastTrainingEndMs <= 0) return;
-		data.training = {
-			typeName: null,
-			level: 0,
-			trainingStartMs: 0,
-			trainingEndMs: 0,
-			queueEmptyMs,
-			isCurrentlyTraining: false,
-			lastTrainingEndMs,
-			hasTrainingBooster: false,
-			hasCharacterBooster
-		};
-		return;
-	}
-
-	const trainingStartMs = nextEntry.startDate ? Date.parse(nextEntry.startDate) : Number(nextEntry.trainingStartMs || 0);
-	const trainingEndMs = nextEntry.endDate ? Date.parse(nextEntry.endDate) : Number(nextEntry.trainingEndMs || 0);
-	data.training = {
-		typeName: nextEntry.typeName || '',
-		level: Number(nextEntry.level || 0),
-		trainingStartMs,
-		trainingEndMs,
-		queueEmptyMs,
-		isCurrentlyTraining: trainingStartMs > 0 && trainingEndMs > now && trainingStartMs <= now,
-		lastTrainingEndMs,
-		hasTrainingBooster: Boolean(nextEntry.hasTrainingBooster),
-		hasCharacterBooster
+	const active = pickCurrentOrNextOverviewQueueEntry(rows);
+	const startMs = active?.startDate ? Date.parse(active.startDate) : 0;
+	const endMs = active?.endDate ? Date.parse(active.endDate) : 0;
+	const endTimes = rows.map((row) => row.endDate ? Date.parse(row.endDate) || 0 : 0);
+	return {
+		typeName: active?.typeName || null,
+		level: Number(active?.level || 0),
+		trainingStartMs: startMs,
+		trainingEndMs: endMs,
+		queueEmptyMs: Math.max(0, ...endTimes),
+		isCurrentlyTraining: startMs > 0 && startMs <= now && endMs > now,
+		lastTrainingEndMs: Math.max(Number(overview.lastTrainingEndMs || 0), ...endTimes.filter((end) => end <= now)),
+		hasTrainingBooster: Boolean(active?.hasTrainingBooster),
+		hasCharacterBooster: rows.some((row) => row.hasCharacterBooster || row.hasTrainingBooster)
 	};
 }
 
