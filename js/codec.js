@@ -654,17 +654,19 @@ const ShareSnapshotCodec = (() => {
 	const LEVEL_SP = [0, 250, 1415, 8000, 45255, 256000];
 
 	/**
-	 * Seconds to train `level` from the previous level, or 0 when unknown.
+	 * Seconds to train `level` from the previous level, or null when the
+	 * skill's rank or training attributes are unknown.
 	 * skillInfo(typeId) -> { rank, primary, secondary } (attribute IDs).
 	 */
 	function predictDuration(typeId, level, attributes, skillInfo) {
-		if (!attributes || typeof skillInfo !== 'function' || level < 1 || level > 5) return 0;
+		if (!attributes || typeof skillInfo !== 'function') return null;
+		if (level < 1 || level > 5) return 0;
 		const info = skillInfo(typeId);
 		const rank = Number(info?.rank) || 0;
 		const primary = attributes[ATTRIBUTE_IDS.indexOf(Number(info?.primary))] || 0;
 		const secondary = attributes[ATTRIBUTE_IDS.indexOf(Number(info?.secondary))] || 0;
 		const spPerMinute = primary + secondary / 2;
-		if (rank <= 0 || spPerMinute <= 0) return 0;
+		if (rank <= 0 || spPerMinute <= 0) return null;
 		const needed = Math.ceil(LEVEL_SP[level] * rank) - Math.ceil(LEVEL_SP[level - 1] * rank);
 		return Math.round((needed / spPerMinute) * 60);
 	}
@@ -740,9 +742,17 @@ const ShareSnapshotCodec = (() => {
 		if (snapshot.balanceCents !== undefined) flags |= FLAGS.balance;
 		if (snapshot.clones !== undefined) flags |= FLAGS.clones;
 		if (snapshot.notes !== undefined) flags |= FLAGS.notes;
+		const queueRows = flags & FLAGS.queue
+			? snapshot.queue.filter((r) => Number(r.type_id) > 0).slice(0, MAX_QUEUE)
+			: [];
+		// Attributes are only worth storing when every queued skill's duration
+		// can be predicted. If skill data is missing, exact durations are kept
+		// instead, so the link never depends on data the viewer may not have.
 		const attributes = Array.isArray(snapshot.attributes)
 			&& snapshot.attributes.length === 5
 			&& snapshot.attributes.every((v) => Number.isInteger(v) && v > 0 && v < 256)
+			&& queueRows.length > 0
+			&& queueRows.every((r) => predictDuration(Number(r.type_id), Number(r.level) || 0, snapshot.attributes, skillInfo) !== null)
 			? snapshot.attributes
 			: null;
 		if (attributes) flags |= FLAGS.attributes;
@@ -784,7 +794,7 @@ const ShareSnapshotCodec = (() => {
 		}
 
 		if (flags & FLAGS.queue) {
-			const rows = snapshot.queue.filter((r) => Number(r.type_id) > 0).slice(0, MAX_QUEUE);
+			const rows = queueRows;
 			writeUint(out, rows.length);
 			for (const row of rows) {
 				const typeId = Number(row.type_id);
@@ -799,8 +809,8 @@ const ShareSnapshotCodec = (() => {
 			for (const row of rows) {
 				const end = Math.max(0, Number(row.training_end) || 0);
 				if (end > 0) {
-					const predicted = boundary > 0
-						? predictDuration(Number(row.type_id), Number(row.level), attributes, skillInfo)
+					const predicted = boundary > 0 && attributes
+						? predictDuration(Number(row.type_id), Number(row.level) || 0, attributes, skillInfo) || 0
 						: 0;
 					writeUint(out, zigzag(end - boundary - predicted) + 1);
 					boundary = end;
@@ -916,11 +926,16 @@ const ShareSnapshotCodec = (() => {
 			queue.forEach((row, index) => {
 				// Each row starts where the previous one ended, like the live queue.
 				if (boundary > 0) row.training_start = boundary;
+				// Always present (0 = unknown, e.g. a paused queue), so a queue row
+				// can never be mistaken for a trained skill.
+				row.training_end = 0;
 				const encodedEnd = readUint(state);
 				if (encodedEnd > 0) {
-					const predicted = boundary > 0
-						? predictDuration(row.type_id, row.level, attributes, skillInfo)
-						: 0;
+					let predicted = 0;
+					if (boundary > 0 && attributes) {
+						predicted = predictDuration(row.type_id, row.level, attributes, skillInfo);
+						if (predicted === null) throw new Error('Skill data needed to read this share is unavailable');
+					}
 					boundary += predicted + unzigzag(encodedEnd - 1);
 					row.training_end = boundary;
 				}

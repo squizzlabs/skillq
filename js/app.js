@@ -901,7 +901,8 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 	}
 
 	const shareContext = await getCharacterShareContext(characterId, { cacheOnly: true });
-	await ensureLocalSdeDataLoaded();
+	// Without skill data the codec stores exact queue durations instead.
+	await ensureShareSkillDataLoaded();
 	const payload = encodeCompactSharePayload(snapshot, getShareSkillInfo);
 	const signature = await createCompactShareSignature(shareContext, payload);
 	return `${window.location.origin}/s#${payload}${signature}`;
@@ -956,6 +957,9 @@ function decodeCompactSharePayload(payload, skillInfo = null) {
 	try {
 		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX, skillInfo, getShareImplantIndex());
 	} catch (err) {
+		if (/skill data/i.test(err?.message || '')) {
+			throw new Error('Skill data for this share could not be loaded. Please reload the page.');
+		}
 		throw new Error('This shared link could not be decoded.');
 	}
 }
@@ -1418,7 +1422,7 @@ async function hydrateSharedJumpClones(rows) {
 	})));
 }
 
-async function hydrateSharedSkills(records) {
+async function hydrateSharedSkills(records, { absoluteQueueTimes = false } = {}) {
 	const typeInfos = new Map(await Promise.all(records.map(async (record) => [record.type_id, await getTypeInfo(record.type_id)])));
 	const groupIds = Array.from(new Set(Array.from(typeInfos.values()).map((info) => info?.group_id).filter(Boolean)));
 	const groupInfos = new Map(await Promise.all(groupIds.map(async (groupId) => [groupId, await getGroupInfo(groupId)])));
@@ -1437,7 +1441,8 @@ async function hydrateSharedSkills(records) {
 		}
 	}
 
-	const compactQueueTimes = normalizeSharedQueueTimings(queueEntryRecords);
+	// Compact (v2) shares already carry absolute times; only v1 rows are deltas.
+	const compactQueueTimes = absoluteQueueTimes ? queueEntryRecords : normalizeSharedQueueTimings(queueEntryRecords);
 
 	// Build queue display entries (one per original queue position, sorted by start time)
 	const queue = compactQueueTimes
@@ -1605,8 +1610,8 @@ async function loadSharedSnapshot(shareData) {
 		if (!shareData.compactPayload || shareData.signature.length !== SHARE_COMPACT_SIGNATURE_LENGTH) {
 			throw new Error('This shared link is missing required data.');
 		}
-		await ensureLocalSdeDataLoaded();
-		const snapshot = decodeCompactSharePayload(shareData.compactPayload, getShareSkillInfo);
+		const skillDataLoaded = await ensureShareSkillDataLoaded();
+		const snapshot = decodeCompactSharePayload(shareData.compactPayload, skillDataLoaded ? getShareSkillInfo : null);
 		if (!(snapshot.characterId > 0)) {
 			throw new Error('This shared link is missing required data.');
 		}
@@ -1622,6 +1627,7 @@ async function loadSharedSnapshot(shareData) {
 			totalSP: snapshot.totalSP ?? null,
 			balance: snapshot.balanceCents !== undefined ? snapshot.balanceCents / 100 : null,
 			records: [...(snapshot.skills || []), ...(snapshot.queue || [])],
+			absoluteQueueTimes: true,
 			jumpClones: snapshot.clones || null,
 			notes: snapshot.notes ?? null
 		};
@@ -1706,7 +1712,7 @@ async function renderSharedCharacterPage() {
 		const decodedJumpClones = shared.jumpClones || [];
 		const sharedNotes = shared.notes || '';
 		const [sharedData, sharedJumpClones] = await Promise.all([
-			hydrateSharedSkills(decodedRecords),
+			hydrateSharedSkills(decodedRecords, { absoluteQueueTimes: shared.absoluteQueueTimes === true }),
 			hydrateSharedJumpClones(decodedJumpClones)
 		]);
 		const trainingSummary = findSharedTrainingSummary(sharedData.queue);
@@ -5207,6 +5213,18 @@ async function getGroupInfo(groupId) {
 		groupInfoCache.set(normalizedGroupId, fallback);
 		return fallback;
 	}
+}
+
+// Loads the bundled skill data that compact share links need to predict queue
+// times. Returns false (after one retry) if it could not be loaded.
+async function ensureShareSkillDataLoaded() {
+	const loaded = () => typeof SHARE_SKILL_INDEX !== 'undefined'
+		&& SHARE_SKILL_INDEX.every((typeId) => localTypeInfoCache.has(String(typeId)));
+	await ensureLocalSdeDataLoaded();
+	if (loaded()) return true;
+	localSdeDataPromise = null;
+	await ensureLocalSdeDataLoaded();
+	return loaded();
 }
 
 async function ensureLocalSdeDataLoaded() {

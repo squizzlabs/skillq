@@ -72,7 +72,7 @@ test('round trips every section', () => {
   assert.deepEqual(decoded.queue, [
     { type_id: index[3], level: 4, training_start: 1797000100, training_end: 1797100000 },
     { type_id: 99999999, level: 4, training_start: 1797100000, training_end: 1797300000 },
-    { type_id: index[3], level: 5, training_start: 1797300000 }
+    { type_id: index[3], level: 5, training_start: 1797300000, training_end: 0 }
   ]);
   assert.deepEqual(decoded.clones, [
     { name: 'Jump Clone 1', locationId: 60003760, locationType: 'station', implantTypeIds: [9899, 10216, 99999998] },
@@ -94,6 +94,50 @@ test('queue durations survive any attributes, even wrong ones', () => {
     const snapshot = { characterId: 1, snapshotUnix: 1797000000, queue, attributes };
     const decoded = ctx.decodeCompactSharePayload(ctx.encodeCompactSharePayload(snapshot, ctx.getShareSkillInfo), ctx.getShareSkillInfo);
     assert.deepEqual(plain(decoded.queue.map((r) => r.training_end)), plain(queue.map((r) => r.training_end)));
+  }
+});
+
+test('paused queue rows stay queue rows, not trained skills', () => {
+  const ctx = context();
+  const index = ctx.SHARE_SKILL_INDEX;
+  const snapshot = {
+    characterId: 1,
+    snapshotUnix: 1797000000,
+    attributes: [20, 25, 25, 26, 30],
+    skills: [{ type_id: index[4], level: 3 }],
+    queue: [
+      { type_id: index[4], level: 4, training_start: 0, training_end: 0 },
+      { type_id: index[4], level: 5, training_start: 0, training_end: 0 }
+    ]
+  };
+  const decoded = plain(ctx.decodeCompactSharePayload(ctx.encodeCompactSharePayload(snapshot, ctx.getShareSkillInfo), ctx.getShareSkillInfo));
+  assert.deepEqual(decoded.skills, [{ type_id: index[4], level: 3 }]);
+  assert.deepEqual(decoded.queue, [
+    { type_id: index[4], level: 4, training_end: 0 },
+    { type_id: index[4], level: 5, training_end: 0 }
+  ]);
+  // The shared page splits trained skills from queue rows on these properties.
+  for (const row of decoded.queue) assert.ok(Object.prototype.hasOwnProperty.call(row, 'training_end'));
+});
+
+test('missing skill data never silently changes queue times', () => {
+  const ctx = context();
+  const index = ctx.SHARE_SKILL_INDEX;
+  const queue = [
+    { type_id: index[1], level: 3, training_start: 1797000000, training_end: 1797000500 },
+    { type_id: index[2], level: 5, training_end: 1797421990 }
+  ];
+  const snapshot = { characterId: 1, snapshotUnix: 1797000000, attributes: [20, 25, 25, 26, 30], queue };
+  // Viewer could not load skill data: refuse rather than show wrong times.
+  const predicted = ctx.encodeCompactSharePayload(snapshot, ctx.getShareSkillInfo);
+  assert.throws(() => ctx.decodeCompactSharePayload(predicted, null), /Skill data/);
+  assert.throws(() => ctx.decodeCompactSharePayload(predicted, () => null), /Skill data/);
+  // Sharer could not load skill data: exact durations are stored instead.
+  const exact = ctx.encodeCompactSharePayload(snapshot, () => null);
+  for (const skillInfo of [null, ctx.getShareSkillInfo]) {
+    const decoded = ctx.decodeCompactSharePayload(exact, skillInfo);
+    assert.equal(decoded.attributes, undefined);
+    assert.deepEqual(plain(decoded.queue.map((r) => r.training_end)), [1797000500, 1797421990]);
   }
 });
 
