@@ -141,6 +141,25 @@ test('missing skill data never silently changes queue times', () => {
   }
 });
 
+test('queue rows round trip through every level case', () => {
+  const ctx = context();
+  const index = ctx.SHARE_SKILL_INDEX;
+  const skills = [{ type_id: index[0], level: 5 }, { type_id: index[1], level: 2 }, { type_id: index[2], level: 4 }];
+  const queue = [
+    { type_id: index[1], level: 4, training_start: 1797000000, training_end: 1797000100 }, // skips a level
+    { type_id: index[1], level: 3, training_end: 1797000200 }, // goes back down
+    { type_id: index[0], level: 5, training_end: 1797000300 }, // already at V
+    { type_id: index[2], level: 5, training_end: 1797000400 }, // the usual +1
+    { type_id: index[400], level: 1, training_end: 1797000500 }, // not injected
+    { type_id: 99999999, level: 2, training_end: 1797000600 } // not in the list
+  ];
+  for (const withSkills of [true, false]) {
+    const snapshot = { characterId: 1, snapshotUnix: 1797000000, queue, ...(withSkills ? { skills } : {}) };
+    const decoded = plain(ctx.decodeCompactSharePayload(ctx.encodeCompactSharePayload(snapshot)));
+    assert.deepEqual(decoded.queue.map((r) => [r.type_id, r.level, r.training_end]), queue.map((r) => [r.type_id, r.level, r.training_end]));
+  }
+});
+
 test('omitted sections stay omitted', () => {
   const ctx = context();
   const decoded = plain(ctx.decodeCompactSharePayload(ctx.encodeCompactSharePayload({ characterId: 7, snapshotUnix: 1797000000, totalSP: 5 })));

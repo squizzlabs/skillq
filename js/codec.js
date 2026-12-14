@@ -648,6 +648,8 @@ console.log("decoded:", decoded);
  */
 const ShareSnapshotCodec = (() => {
 	const VERSION = 2;
+	// Snapshot times are stored as seconds since 2026-01-01 UTC.
+	const TIME_BASE = 1767225600;
 	const FLAGS = { skills: 1, queue: 2, totalSP: 4, balance: 8, clones: 16, notes: 32, attributes: 64 };
 	// Dogma attribute IDs 164-168, in the order they are stored.
 	const ATTRIBUTE_IDS = [164, 165, 166, 167, 168];
@@ -670,6 +672,33 @@ const ShareSnapshotCodec = (() => {
 		const needed = Math.ceil(LEVEL_SP[level] * rank) - Math.ceil(LEVEL_SP[level - 1] * rank);
 		return Math.round((needed / spPerMinute) * 60);
 	}
+	/**
+	 * Queue rows are stored as a position among the skills that can still be
+	 * trained (current level below V), which fits in one byte for nearly every
+	 * character, instead of a position in the whole skill list. `known` holds
+	 * each indexed skill's current level (-1 = not injected, null = unknown)
+	 * and is advanced row by row identically on both sides.
+	 */
+	function queueCandidates(known) {
+		const candidates = [];
+		for (let i = 0; i < known.length; i += 1) {
+			if (known[i] === null || known[i] < 5) candidates.push(i);
+		}
+		return candidates;
+	}
+
+	function writeFixed(out, value, width) {
+		out.push(value & 0xff);
+		if (width === 2) out.push((value >> 8) & 0xff);
+	}
+
+	function readFixed(state, width) {
+		if (state.pos + width > state.bytes.length) throw new Error('Truncated share queue');
+		let value = state.bytes[state.pos++];
+		if (width === 2) value |= state.bytes[state.pos++] << 8;
+		return value;
+	}
+
 	const LOCATION_KIND = { label: 0, station: 1, structure: 2 };
 	const MAX_QUEUE = 25;
 	const MAX_CLONES = 25;
@@ -757,8 +786,9 @@ const ShareSnapshotCodec = (() => {
 			: null;
 		if (attributes) flags |= FLAGS.attributes;
 		writeUint(out, flags);
-		writeUint(out, snapshot.snapshotUnix);
+		writeUint(out, Math.max(0, Number(snapshot.snapshotUnix) - TIME_BASE));
 		if (attributes) out.push(...attributes);
+		let known = new Array(skillIndex.length).fill(null);
 		if (flags & FLAGS.totalSP) writeUint(out, snapshot.totalSP);
 		if (flags & FLAGS.balance) writeUint(out, snapshot.balanceCents);
 
@@ -783,6 +813,7 @@ const ShareSnapshotCodec = (() => {
 			// One byte per skill: wasteful raw, but byte-aligned runs compress far
 			// better than packed bits once the whole stream is deflated.
 			for (let i = 0; i < used; i += 1) out.push(levels[i]);
+			known = levels.map((value) => value - 1);
 			const extraRows = [...extras.entries()].sort((a, b) => a[0] - b[0]);
 			writeUint(out, extraRows.length);
 			let prev = 0;
@@ -796,15 +827,39 @@ const ShareSnapshotCodec = (() => {
 		if (flags & FLAGS.queue) {
 			const rows = queueRows;
 			writeUint(out, rows.length);
-			for (const row of rows) {
+			const surprises = [];
+			const rowBytes = [];
+			rows.forEach((row, rowIndex) => {
 				const typeId = Number(row.type_id);
 				const level = Math.max(0, Math.min(5, Number(row.level) || 0));
-				const ref = indexOf.has(typeId) ? indexOf.get(typeId) + 1 : 0;
-				writeUint(out, ref * 8 + level);
-				if (ref === 0) writeUint(out, typeId);
+				const candidates = queueCandidates(known);
+				const width = candidates.length + 1 <= 256 ? 1 : 2;
+				const i = indexOf.has(typeId) ? indexOf.get(typeId) : -1;
+				const position = i >= 0 ? candidates.indexOf(i) : -1;
+				if (position < 0) {
+					// Escape: a skill outside the list, or one already at V.
+					writeFixed(rowBytes, candidates.length, width);
+					writeUint(rowBytes, typeId);
+					rowBytes.push(level);
+					if (i >= 0) known[i] = level;
+					return;
+				}
+				writeFixed(rowBytes, position, width);
+				const expected = known[i] === null ? 1 : known[i] + 1;
+				if (level !== expected) surprises.push([rowIndex, level]);
+				known[i] = level;
+			});
+			// Rows whose level is not "one above the current level" come first,
+			// so the decoder can track levels while reading the rows.
+			writeUint(out, surprises.length);
+			for (const [rowIndex, level] of surprises) {
+				writeUint(out, rowIndex);
+				out.push(level);
 			}
+			for (const b of rowBytes) out.push(b);
 			const firstStart = rows.length ? Math.max(0, Number(rows[0].training_start) || 0) : 0;
-			writeUint(out, firstStart);
+			// Stored relative to the snapshot time (0 = no start).
+			writeUint(out, firstStart > 0 ? zigzag(Number(snapshot.snapshotUnix) - firstStart) + 1 : 0);
 			let boundary = firstStart;
 			for (const row of rows) {
 				const end = Math.max(0, Number(row.training_end) || 0);
@@ -877,7 +932,8 @@ const ShareSnapshotCodec = (() => {
 		if (readUint(state) !== VERSION) throw new Error('Unsupported share format');
 		const characterId = readUint(state);
 		const flags = readUint(state);
-		const result = { characterId, snapshotUnix: readUint(state) };
+		const result = { characterId, snapshotUnix: readUint(state) + TIME_BASE };
+		let known = new Array(skillIndex.length).fill(null);
 		let attributes = null;
 		if (flags & FLAGS.attributes) {
 			if (state.pos + 5 > bytes.length) throw new Error('Truncated share attributes');
@@ -898,6 +954,7 @@ const ShareSnapshotCodec = (() => {
 				if (value > 6) throw new Error('Invalid skill level');
 				if (value > 0) skills.push({ type_id: skillIndex[i], level: value - 1 });
 			}
+			known = known.map((_, i) => (i < used ? bytes[state.pos - used + i] - 1 : -1));
 			const extraCount = readUint(state);
 			let prev = 0;
 			for (let i = 0; i < extraCount; i += 1) {
@@ -912,16 +969,38 @@ const ShareSnapshotCodec = (() => {
 		if (flags & FLAGS.queue) {
 			const count = readUint(state);
 			if (count > MAX_QUEUE) throw new Error('Too many queue rows');
-			const queue = [];
-			for (let i = 0; i < count; i += 1) {
-				const packed = readUint(state);
-				const ref = Math.floor(packed / 8);
-				const level = packed % 8;
-				if (level > 5 || ref > skillIndex.length) throw new Error('Invalid queue row');
-				const typeId = ref === 0 ? readUint(state) : skillIndex[ref - 1];
-				queue.push({ type_id: typeId, level });
+			const surprises = new Map();
+			const surpriseCount = readUint(state);
+			if (surpriseCount > count) throw new Error('Invalid queue levels');
+			for (let k = 0; k < surpriseCount; k += 1) {
+				const rowIndex = readUint(state);
+				const level = bytes[state.pos++];
+				if (rowIndex >= count || !(level <= 5)) throw new Error('Invalid queue levels');
+				surprises.set(rowIndex, level);
 			}
-			const firstStart = readUint(state);
+			const queue = [];
+			for (let r = 0; r < count; r += 1) {
+				const candidates = queueCandidates(known);
+				const width = candidates.length + 1 <= 256 ? 1 : 2;
+				const position = readFixed(state, width);
+				if (position === candidates.length) {
+					const typeId = readUint(state);
+					const level = bytes[state.pos++];
+					if (!(level <= 5) || typeId <= 0) throw new Error('Invalid queue row');
+					const i = skillIndex.indexOf(typeId);
+					if (i >= 0) known[i] = level;
+					queue.push({ type_id: typeId, level });
+					continue;
+				}
+				if (position > candidates.length) throw new Error('Invalid queue row');
+				const i = candidates[position];
+				const level = surprises.has(r) ? surprises.get(r) : (known[i] === null ? 1 : known[i] + 1);
+				if (level > 5) throw new Error('Invalid queue row');
+				known[i] = level;
+				queue.push({ type_id: skillIndex[i], level });
+			}
+			const encodedStart = readUint(state);
+			const firstStart = encodedStart > 0 ? result.snapshotUnix - unzigzag(encodedStart - 1) : 0;
 			let boundary = firstStart;
 			queue.forEach((row, index) => {
 				// Each row starts where the previous one ended, like the live queue.
