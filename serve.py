@@ -29,6 +29,8 @@ class SpaFallbackHandler(SimpleHTTPRequestHandler):
         "/readme/",
         "/share",
         "/share/",
+        "/s",
+        "/s/",
         "/manage",
         "/manage/",
         "/settings",

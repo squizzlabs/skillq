@@ -49,6 +49,7 @@ const SIMPLEESI_CHAR_KEY_PREFIX = 'simpleesi-';
 const SIMPLEESI_AUTHED_SUFFIX = '-authed_json';
 const SHARE_URL_VERSION = 1;
 const SHARE_COMPACT_URL_VERSION = 2;
+const SHARE_COMPACT_SIGNATURE_LENGTH = 6;
 const SHARE_LINK_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 const SHARE_EMPTY_SKILLS_TOKEN = 'none';
 const SHARE_SECTION_KEYS = {
@@ -244,7 +245,7 @@ async function main() {
 }
 
 function isSpaPath(pathname) {
-	return pathname === '/' || pathname === '/readme' || pathname === '/readme/' || pathname === '/share' || pathname === '/share/' || pathname.startsWith('/share/') || pathname === '/auth' || pathname === '/login' || pathname === '/login-check' || pathname === '/logout' || pathname === '/manage' || pathname === '/manage/' || pathname === '/settings' || pathname === '/settings/' || pathname === '/account' || pathname === '/account/' || pathname.startsWith('/char/') || pathname.startsWith('/item/');
+	return pathname === '/' || pathname === '/readme' || pathname === '/readme/' || pathname === '/share' || pathname === '/share/' || pathname.startsWith('/share/') || pathname === '/s' || pathname === '/s/' || pathname === '/auth' || pathname === '/login' || pathname === '/login-check' || pathname === '/logout' || pathname === '/manage' || pathname === '/manage/' || pathname === '/settings' || pathname === '/settings/' || pathname === '/account' || pathname === '/account/' || pathname.startsWith('/char/') || pathname.startsWith('/item/');
 }
 
 function initSpaNavigation() {
@@ -378,7 +379,7 @@ function parseRoute(pathname) {
 	if (cleaned === '/readme') {
 		return { name: 'readme' };
 	}
-	if (cleaned === '/share' || cleaned.startsWith('/share/')) {
+	if (cleaned === '/share' || cleaned.startsWith('/share/') || cleaned === '/s') {
 		return { name: 'share' };
 	}
 	if (parts[0] === 'char' && parts[2] === 'share' && parts.length >= 4) {
@@ -848,7 +849,12 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 	const selectedQueueSource = Array.isArray(queue) && queue.length > 0
 		? queue
 		: (Array.isArray(overviewCached?.queue) ? overviewCached.queue : []);
-	const snapshot = { snapshotUnix: Math.floor(Date.now() / 1000) };
+	const trainCached = await cacheGetCharacterData(getTrainCacheKey(characterId));
+	const snapshot = {
+		characterId: Number(characterId),
+		snapshotUnix: Math.floor(Date.now() / 1000),
+		attributes: getShareAttributes(trainCached)
+	};
 
 	if (sections[SHARE_SECTION_KEYS.overviewSkills]) {
 		snapshot.skills = (Array.isArray(skills) ? skills : [])
@@ -873,7 +879,6 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 		snapshot.balanceCents = Math.max(0, Math.round(Number(character?.balance || 0) * 100));
 	}
 	if (sections[SHARE_SECTION_KEYS.jumpClones]) {
-		const trainCached = await cacheGetCharacterData(getTrainCacheKey(characterId));
 		const jumpClones = (Array.isArray(trainCached?.clones) ? trainCached.clones : [])
 			.filter((clone) => !clone?.isActive);
 		if (jumpClones.length === 0) {
@@ -896,15 +901,36 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 	}
 
 	const shareContext = await getCharacterShareContext(characterId, { cacheOnly: true });
-	const payload = encodeCompactSharePayload(snapshot);
+	await ensureLocalSdeDataLoaded();
+	const payload = encodeCompactSharePayload(snapshot, getShareSkillInfo);
 	const signature = await createCompactShareSignature(shareContext, payload);
-	return `${window.location.origin}/share/${encodeURIComponent(characterId)}#${payload}.${signature}`;
+	return `${window.location.origin}/s#${payload}${signature}`;
+}
+
+// Character attributes (charisma, intelligence, memory, perception, willpower)
+// let the share predict queue durations instead of storing them.
+function getShareAttributes(trainCached) {
+	const rows = Array.isArray(trainCached?.implants) ? trainCached.implants : [];
+	const values = TRAINING_ATTRIBUTE_NAMES.map((name) => Math.round(Number(rows.find((row) => row?.attributeName === name)?.baseValue || 0)));
+	return values.every((value) => value > 0 && value < 256) ? values : undefined;
+}
+
+// Skill rank and training attributes, from the bundled SDE skill data. Must be
+// loaded (ensureLocalSdeDataLoaded) before encoding or decoding a share.
+function getShareSkillInfo(typeId) {
+	const info = localTypeInfoCache.get(String(typeId));
+	if (!info) return null;
+	return {
+		rank: _getDogmaValue(info, 275),
+		primary: _getDogmaValue(info, 180),
+		secondary: _getDogmaValue(info, 181)
+	};
 }
 
 // Compact share payload: 'z' + deflated snapshot, or 'r' + raw snapshot when
 // fflate could not load. Both are base64url.
-function encodeCompactSharePayload(snapshot) {
-	const raw = ShareSnapshotCodec.encode(snapshot, SHARE_SKILL_INDEX);
+function encodeCompactSharePayload(snapshot, skillInfo = null) {
+	const raw = ShareSnapshotCodec.encode(snapshot, SHARE_SKILL_INDEX, skillInfo, getShareImplantIndex());
 	if (typeof window !== 'undefined' && typeof window.fflate?.deflateSync === 'function') {
 		const deflated = window.fflate.deflateSync(raw, { level: 9 });
 		if (deflated.length < raw.length) return `z${bytesToBase64Url(deflated)}`;
@@ -912,7 +938,11 @@ function encodeCompactSharePayload(snapshot) {
 	return `r${bytesToBase64Url(raw)}`;
 }
 
-function decodeCompactSharePayload(payload) {
+function getShareImplantIndex() {
+	return typeof SHARE_IMPLANT_INDEX === 'undefined' ? [] : SHARE_IMPLANT_INDEX;
+}
+
+function decodeCompactSharePayload(payload, skillInfo = null) {
 	const text = String(payload || '');
 	let bytes = base64UrlToBytes(text.slice(1));
 	if (text[0] === 'z') {
@@ -924,7 +954,7 @@ function decodeCompactSharePayload(payload) {
 		throw new Error('This shared link is invalid.');
 	}
 	try {
-		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX);
+		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX, skillInfo, getShareImplantIndex());
 	} catch (err) {
 		throw new Error('This shared link could not be decoded.');
 	}
@@ -938,7 +968,7 @@ async function createCompactShareSignature(shareContext, payload) {
 		String(shareContext.corporationJoinDate || ''),
 		String(payload || '')
 	].join('|');
-	return (await sha256Base64Url(signatureText)).slice(0, 8);
+	return (await sha256Base64Url(signatureText)).slice(0, SHARE_COMPACT_SIGNATURE_LENGTH);
 }
 
 async function renderCurrentNavbarForUtilityPage() {
@@ -1568,21 +1598,23 @@ function showSharedCharacterLoading(characterId) {
 
 // Verifies and decodes a share link of either format into one shape.
 async function loadSharedSnapshot(shareData) {
-	const characterId = shareData.characterId;
-	if (!characterId || !shareData.signature) {
-		throw new Error('This shared link is missing required data.');
-	}
-
 	if (shareData.version === SHARE_COMPACT_URL_VERSION) {
 		if (typeof ShareSnapshotCodec === 'undefined' || typeof SHARE_SKILL_INDEX === 'undefined') {
 			throw new Error('Share codec is not available.');
 		}
-		const shareContext = await getCharacterShareContext(characterId);
+		if (!shareData.compactPayload || shareData.signature.length !== SHARE_COMPACT_SIGNATURE_LENGTH) {
+			throw new Error('This shared link is missing required data.');
+		}
+		await ensureLocalSdeDataLoaded();
+		const snapshot = decodeCompactSharePayload(shareData.compactPayload, getShareSkillInfo);
+		if (!(snapshot.characterId > 0)) {
+			throw new Error('This shared link is missing required data.');
+		}
+		const shareContext = await getCharacterShareContext(String(snapshot.characterId));
 		const expectedSignature = await createCompactShareSignature(shareContext, shareData.compactPayload);
 		if (expectedSignature !== shareData.signature) {
 			throw new Error('Sorry, that share link is invalid.');
 		}
-		const snapshot = decodeCompactSharePayload(shareData.compactPayload);
 		validateSharedSnapshotTime(snapshot.snapshotUnix);
 		return {
 			shareContext,
@@ -1597,6 +1629,10 @@ async function loadSharedSnapshot(shareData) {
 
 	if (shareData.version !== SHARE_URL_VERSION) {
 		throw new Error('This shared link uses an unsupported format version.');
+	}
+	const characterId = shareData.characterId;
+	if (!characterId || !shareData.signature) {
+		throw new Error('This shared link is missing required data.');
 	}
 	const encodedSkills = shareData.encodedSkills;
 	const encodedTotalSP = shareData.encodedTotalSP;
@@ -1756,19 +1792,22 @@ function parseSharedCharacterRoute() {
 	const pathname = window.location.pathname.replace(/\/+$/, '') || '/share';
 	const parts = pathname.split('/').filter(Boolean);
 
-	// Current format: /share/<characterId>#<payload>
+	// Compact format: /s#<payload><signature>
+	if (parts[0] === 's' && parts.length === 1) {
+		const joined = window.location.hash.slice(1);
+		return {
+			version: SHARE_COMPACT_URL_VERSION,
+			characterId: '',
+			compactPayload: joined.slice(0, -SHARE_COMPACT_SIGNATURE_LENGTH),
+			signature: joined.slice(-SHARE_COMPACT_SIGNATURE_LENGTH)
+		};
+	}
+
+	// Older format: /share/<characterId>#<payload>
 	if (parts[0] === 'share' && parts.length === 2 && window.location.hash) {
 		const joined = window.location.hash.slice(1);
 		const segments = joined.split('.');
-		// Compact format: /share/<characterId>#<payload>.<signature>
-		if (segments.length === 2) {
-			return {
-				version: SHARE_COMPACT_URL_VERSION,
-				characterId: decodeURIComponent(parts[1] || ''),
-				compactPayload: segments[0],
-				signature: segments[1]
-			};
-		}
+
 		let encodedJumpClones = '';
 		let encodedNotes = '';
 		if (segments.length >= 7) {

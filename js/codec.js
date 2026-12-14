@@ -625,23 +625,49 @@ console.log("decoded:", decoded);
  *
  * Layout (all integers are LEB128 varuints unless noted):
  * - format version (= 2)
- * - flags: 1 skills, 2 queue, 4 total SP, 8 wallet, 16 jump clones, 32 notes
+ * - character ID
+ * - flags: 1 skills, 2 queue, 4 total SP, 8 wallet, 16 jump clones, 32 notes,
+ *   64 attributes
  * - snapshot unix time
+ * - [attributes: 5 bytes, charisma, intelligence, memory, perception, willpower]
  * - [total SP] [wallet balance in cents]
  * - skills: N, then N bytes, one per SHARE_SKILL_INDEX
  *   entry (0 = not injected, 1-6 = level 0-5); then the count of extra skills
  *   not in the index, each as zig-zag type ID delta + level
  * - queue: count, then per row ((index + 1) * 8 + level) where index 0 means
  *   "raw type ID follows"; first row's training start (0 = none); per row the
- *   end time as zig-zag delta from the previous boundary + 1 (0 = no end)
+ *   training duration as a zig-zag correction to the duration predicted from
+ *   the skill's rank and the stored attributes, + 1 (0 = no end). Durations are
+ *   almost always exactly as predicted, so this costs ~1 byte a row instead of 3.
  * - jump clones: location count, each as kind (0 text label, 1 station ID,
  *   2 structure ID) + value; clone count, each as location index, name
- *   (0 length = default "Jump Clone N"), sorted implant type ID deltas
+ *   (0 length = default "Jump Clone N"), implant count, then implants sorted
+ *   by their SHARE_IMPLANT_INDEX position, each as (position delta + 1), or
+ *   0 followed by the raw type ID for implants missing from that list
  * - notes: UTF-8 byte length + bytes
  */
 const ShareSnapshotCodec = (() => {
 	const VERSION = 2;
-	const FLAGS = { skills: 1, queue: 2, totalSP: 4, balance: 8, clones: 16, notes: 32 };
+	const FLAGS = { skills: 1, queue: 2, totalSP: 4, balance: 8, clones: 16, notes: 32, attributes: 64 };
+	// Dogma attribute IDs 164-168, in the order they are stored.
+	const ATTRIBUTE_IDS = [164, 165, 166, 167, 168];
+	const LEVEL_SP = [0, 250, 1415, 8000, 45255, 256000];
+
+	/**
+	 * Seconds to train `level` from the previous level, or 0 when unknown.
+	 * skillInfo(typeId) -> { rank, primary, secondary } (attribute IDs).
+	 */
+	function predictDuration(typeId, level, attributes, skillInfo) {
+		if (!attributes || typeof skillInfo !== 'function' || level < 1 || level > 5) return 0;
+		const info = skillInfo(typeId);
+		const rank = Number(info?.rank) || 0;
+		const primary = attributes[ATTRIBUTE_IDS.indexOf(Number(info?.primary))] || 0;
+		const secondary = attributes[ATTRIBUTE_IDS.indexOf(Number(info?.secondary))] || 0;
+		const spPerMinute = primary + secondary / 2;
+		if (rank <= 0 || spPerMinute <= 0) return 0;
+		const needed = Math.ceil(LEVEL_SP[level] * rank) - Math.ceil(LEVEL_SP[level - 1] * rank);
+		return Math.round((needed / spPerMinute) * 60);
+	}
 	const LOCATION_KIND = { label: 0, station: 1, structure: 2 };
 	const MAX_QUEUE = 25;
 	const MAX_CLONES = 25;
@@ -702,8 +728,10 @@ const ShareSnapshotCodec = (() => {
 	 *     notes? }
 	 *   A section is included when its key is present (not undefined).
 	 */
-	function encode(snapshot, skillIndex) {
+	function encode(snapshot, skillIndex, skillInfo = null, implantIndex = []) {
 		const out = [VERSION];
+		const implantIndexOf = skillIndexMap(implantIndex);
+		writeUint(out, snapshot.characterId);
 		const indexOf = skillIndexMap(skillIndex);
 		let flags = 0;
 		if (snapshot.skills !== undefined) flags |= FLAGS.skills;
@@ -712,8 +740,15 @@ const ShareSnapshotCodec = (() => {
 		if (snapshot.balanceCents !== undefined) flags |= FLAGS.balance;
 		if (snapshot.clones !== undefined) flags |= FLAGS.clones;
 		if (snapshot.notes !== undefined) flags |= FLAGS.notes;
+		const attributes = Array.isArray(snapshot.attributes)
+			&& snapshot.attributes.length === 5
+			&& snapshot.attributes.every((v) => Number.isInteger(v) && v > 0 && v < 256)
+			? snapshot.attributes
+			: null;
+		if (attributes) flags |= FLAGS.attributes;
 		writeUint(out, flags);
 		writeUint(out, snapshot.snapshotUnix);
+		if (attributes) out.push(...attributes);
 		if (flags & FLAGS.totalSP) writeUint(out, snapshot.totalSP);
 		if (flags & FLAGS.balance) writeUint(out, snapshot.balanceCents);
 
@@ -764,7 +799,10 @@ const ShareSnapshotCodec = (() => {
 			for (const row of rows) {
 				const end = Math.max(0, Number(row.training_end) || 0);
 				if (end > 0) {
-					writeUint(out, zigzag(end - boundary) + 1);
+					const predicted = boundary > 0
+						? predictDuration(Number(row.type_id), Number(row.level), attributes, skillInfo)
+						: 0;
+					writeUint(out, zigzag(end - boundary - predicted) + 1);
 					boundary = end;
 				} else {
 					writeUint(out, 0);
@@ -804,13 +842,18 @@ const ShareSnapshotCodec = (() => {
 				const implants = [...new Set((clone.implantTypeIds || [])
 					.map(Number)
 					.filter((id) => Number.isSafeInteger(id) && id > 0))]
-					.sort((a, b) => a - b)
 					.slice(0, MAX_IMPLANTS);
+				const known = implants.filter((id) => implantIndexOf.has(id)).map((id) => implantIndexOf.get(id)).sort((a, b) => a - b);
+				const unknown = implants.filter((id) => !implantIndexOf.has(id)).sort((a, b) => a - b);
 				writeUint(out, implants.length);
-				let prev = 0;
-				for (const id of implants) {
-					writeUint(out, id - prev);
-					prev = id;
+				let prev = -1;
+				for (const position of known) {
+					writeUint(out, position - prev);
+					prev = position;
+				}
+				for (const id of unknown) {
+					writeUint(out, 0);
+					writeUint(out, id);
 				}
 			});
 		}
@@ -819,11 +862,19 @@ const ShareSnapshotCodec = (() => {
 		return Uint8Array.from(out);
 	}
 
-	function decode(bytes, skillIndex) {
+	function decode(bytes, skillIndex, skillInfo = null, implantIndex = []) {
 		const state = { bytes, pos: 0 };
 		if (readUint(state) !== VERSION) throw new Error('Unsupported share format');
+		const characterId = readUint(state);
 		const flags = readUint(state);
-		const result = { snapshotUnix: readUint(state) };
+		const result = { characterId, snapshotUnix: readUint(state) };
+		let attributes = null;
+		if (flags & FLAGS.attributes) {
+			if (state.pos + 5 > bytes.length) throw new Error('Truncated share attributes');
+			attributes = Array.from(bytes.subarray(state.pos, state.pos + 5));
+			state.pos += 5;
+			result.attributes = attributes;
+		}
 		if (flags & FLAGS.totalSP) result.totalSP = readUint(state);
 		if (flags & FLAGS.balance) result.balanceCents = readUint(state);
 
@@ -867,7 +918,10 @@ const ShareSnapshotCodec = (() => {
 				if (boundary > 0) row.training_start = boundary;
 				const encodedEnd = readUint(state);
 				if (encodedEnd > 0) {
-					boundary += unzigzag(encodedEnd - 1);
+					const predicted = boundary > 0
+						? predictDuration(row.type_id, row.level, attributes, skillInfo)
+						: 0;
+					boundary += predicted + unzigzag(encodedEnd - 1);
 					row.training_end = boundary;
 				}
 			});
@@ -894,10 +948,16 @@ const ShareSnapshotCodec = (() => {
 				const implantCount = readUint(state);
 				if (implantCount > MAX_IMPLANTS) throw new Error('Too many implants');
 				const implantTypeIds = [];
-				let prev = 0;
+				let prev = -1;
 				for (let j = 0; j < implantCount; j += 1) {
-					prev += readUint(state);
-					implantTypeIds.push(prev);
+					const step = readUint(state);
+					if (step === 0) {
+						implantTypeIds.push(readUint(state));
+						continue;
+					}
+					prev += step;
+					if (prev >= implantIndex.length) throw new Error('Share needs a newer implant list');
+					implantTypeIds.push(implantIndex[prev]);
 				}
 				clones.push({ name, ...location, implantTypeIds });
 			}
@@ -909,5 +969,5 @@ const ShareSnapshotCodec = (() => {
 		return result;
 	}
 
-	return { VERSION, encode, decode };
+	return { VERSION, ATTRIBUTE_IDS, encode, decode, predictDuration };
 })();
