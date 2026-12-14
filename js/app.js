@@ -50,10 +50,6 @@ const SIMPLEESI_AUTHED_SUFFIX = '-authed_json';
 const SHARE_URL_VERSION = 1;
 const SHARE_COMPACT_URL_VERSION = 2;
 const SHARE_COMPACT_SIGNATURE_LENGTH = 6;
-// Base URL of the share store Worker (share-worker/), e.g.
-// 'https://skillq-share.example.workers.dev'. When set, share links are
-// skillq.net/s/<id>; when empty or unreachable, the full link is used.
-const SHARE_STORE_URL = '';
 const SHARE_LINK_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 const SHARE_EMPTY_SKILLS_TOKEN = 'none';
 const SHARE_SECTION_KEYS = {
@@ -249,7 +245,7 @@ async function main() {
 }
 
 function isSpaPath(pathname) {
-	return pathname === '/' || pathname === '/readme' || pathname === '/readme/' || pathname === '/share' || pathname === '/share/' || pathname.startsWith('/share/') || pathname === '/s' || pathname.startsWith('/s/') || pathname === '/auth' || pathname === '/login' || pathname === '/login-check' || pathname === '/logout' || pathname === '/manage' || pathname === '/manage/' || pathname === '/settings' || pathname === '/settings/' || pathname === '/account' || pathname === '/account/' || pathname.startsWith('/char/') || pathname.startsWith('/item/');
+	return pathname === '/' || pathname === '/readme' || pathname === '/readme/' || pathname === '/share' || pathname === '/share/' || pathname.startsWith('/share/') || pathname === '/s' || pathname === '/s/' || pathname === '/auth' || pathname === '/login' || pathname === '/login-check' || pathname === '/logout' || pathname === '/manage' || pathname === '/manage/' || pathname === '/settings' || pathname === '/settings/' || pathname === '/account' || pathname === '/account/' || pathname.startsWith('/char/') || pathname.startsWith('/item/');
 }
 
 function initSpaNavigation() {
@@ -383,7 +379,7 @@ function parseRoute(pathname) {
 	if (cleaned === '/readme') {
 		return { name: 'readme' };
 	}
-	if (cleaned === '/share' || cleaned.startsWith('/share/') || cleaned === '/s' || cleaned.startsWith('/s/')) {
+	if (cleaned === '/share' || cleaned.startsWith('/share/') || cleaned === '/s') {
 		return { name: 'share' };
 	}
 	if (parts[0] === 'char' && parts[2] === 'share' && parts.length >= 4) {
@@ -909,55 +905,7 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 	await ensureShareSkillDataLoaded();
 	const payload = encodeCompactSharePayload(snapshot, getShareSkillInfo);
 	const signature = await createCompactShareSignature(shareContext, payload);
-	const fullLink = `${window.location.origin}/s#${payload}${signature}`;
-	const storeId = await storeShareSnapshot(characterId, `${payload}${signature}`);
-	return storeId ? `${window.location.origin}/s/${storeId}` : fullLink;
-}
-
-// Saves the snapshot text with the share store and returns its short ID, or
-// null so the caller falls back to the full, self-contained link.
-async function storeShareSnapshot(characterId, snapshotText) {
-	if (!SHARE_STORE_URL) return null;
-	try {
-		const accessToken = await window.esi.getAccessToken(characterId);
-		if (!accessToken) return null;
-		const response = await fetch(`${SHARE_STORE_URL}/v1/shares`, {
-			method: 'POST',
-			headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-			body: JSON.stringify({ characterId: String(characterId), payload: snapshotText })
-		});
-		if (!response.ok) {
-			console.warn('Share store rejected the snapshot; using the full link.', response.status);
-			return null;
-		}
-		const result = await response.json();
-		return /^[A-Za-z0-9]{4,32}$/.test(String(result?.id || '')) ? result.id : null;
-	} catch (err) {
-		console.warn('Share store unavailable; using the full link.', err);
-		return null;
-	}
-}
-
-async function fetchStoredShareSnapshot(storeId) {
-	if (!SHARE_STORE_URL) {
-		throw new Error('Short share links are not enabled on this site.');
-	}
-	let response;
-	try {
-		response = await fetch(`${SHARE_STORE_URL}/v1/shares/${encodeURIComponent(storeId)}`);
-	} catch (err) {
-		throw new Error('The share service could not be reached. Please try again later.');
-	}
-	if (response.status === 404) {
-		throw new Error('This shared link has expired or does not exist.');
-	}
-	if (!response.ok) {
-		throw new Error('The share service could not be reached. Please try again later.');
-	}
-	const result = await response.json().catch(() => null);
-	const text = String(result?.payload || '');
-	if (!text) throw new Error('This shared link is missing required data.');
-	return text;
+	return `${window.location.origin}/s#${payload}${signature}`;
 }
 
 // Character attributes (charisma, intelligence, memory, perception, willpower)
@@ -1659,14 +1607,6 @@ async function loadSharedSnapshot(shareData) {
 		if (typeof ShareSnapshotCodec === 'undefined' || typeof SHARE_SKILL_INDEX === 'undefined') {
 			throw new Error('Share codec is not available.');
 		}
-		if (shareData.storeId) {
-			const text = await fetchStoredShareSnapshot(shareData.storeId);
-			shareData = {
-				...shareData,
-				compactPayload: text.slice(0, -SHARE_COMPACT_SIGNATURE_LENGTH),
-				signature: text.slice(-SHARE_COMPACT_SIGNATURE_LENGTH)
-			};
-		}
 		if (!shareData.compactPayload || shareData.signature.length !== SHARE_COMPACT_SIGNATURE_LENGTH) {
 			throw new Error('This shared link is missing required data.');
 		}
@@ -1857,17 +1797,6 @@ async function renderSharedCharacterPage() {
 function parseSharedCharacterRoute() {
 	const pathname = window.location.pathname.replace(/\/+$/, '') || '/share';
 	const parts = pathname.split('/').filter(Boolean);
-
-	// Stored format: /s/<id> (snapshot kept by the share store)
-	if (parts[0] === 's' && parts.length === 2) {
-		return {
-			version: SHARE_COMPACT_URL_VERSION,
-			characterId: '',
-			storeId: decodeURIComponent(parts[1] || ''),
-			compactPayload: '',
-			signature: ''
-		};
-	}
 
 	// Compact format: /s#<payload><signature>
 	if (parts[0] === 's' && parts.length === 1) {
