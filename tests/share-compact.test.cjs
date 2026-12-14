@@ -207,3 +207,29 @@ test('real share is far shorter than the old format', async () => {
   assert.ok(payload.length < oldPayload.length * 0.5, `${payload.length} vs ${oldPayload.length}`);
   console.log(`Skills+queue payload: ${oldPayload.length} -> ${payload.length} characters`);
 });
+
+test('old links still decode after skills are appended to the list', () => {
+  const ctx = context();
+  const full = [...ctx.SHARE_SKILL_INDEX];
+  const encodeWith = (list, snapshot) => {
+    const raw = ctx.ShareSnapshotCodec.encode(snapshot, list, null, []);
+    return plain(ctx.ShareSnapshotCodec.decode(raw, full, null, []));
+  };
+  const queue = (rows) => rows.map(([type_id, level], i) => ({ type_id, level, training_start: i ? 0 : 1797000000, training_end: 1797000100 + i * 100 }));
+  const cases = [
+    // A skill the sharer's list did not have yet (raw-ID escape).
+    { list: full.slice(0, full.length - 1), rows: [[full[full.length - 1], 1], [full[3], 2]], skills: [{ type_id: full[3], level: 1 }] },
+    // Queue-only share crossing the 255-candidate boundary (1-byte vs 2-byte rows).
+    { list: full.slice(0, 255), rows: [[full[10], 1], [full[200], 1]] },
+    { list: full.slice(0, 254), rows: [[full[10], 1], [full[200], 1]] }
+  ];
+  for (const { list, rows, skills } of cases) {
+    const snapshot = { characterId: 1, snapshotUnix: 1797000000, queue: queue(rows), ...(skills ? { skills } : {}) };
+    const decoded = encodeWith(list, snapshot);
+    assert.deepEqual(decoded.queue.map((r) => [r.type_id, r.level, r.training_end]), snapshot.queue.map((r) => [r.type_id, r.level, r.training_end]));
+  }
+  // A link made with a longer list than the viewer has asks for a reload.
+  const longer = [...full, 99999990];
+  const raw = ctx.ShareSnapshotCodec.encode({ characterId: 1, snapshotUnix: 1797000000, queue: queue([[full[1], 1]]) }, longer, null, []);
+  assert.throws(() => ctx.ShareSnapshotCodec.decode(raw, full, null, []), /newer skill list/);
+});

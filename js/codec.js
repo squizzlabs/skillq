@@ -634,11 +634,15 @@ console.log("decoded:", decoded);
  * - skills: N, then N bytes, one per SHARE_SKILL_INDEX
  *   entry (0 = not injected, 1-6 = level 0-5); then the count of extra skills
  *   not in the index, each as zig-zag type ID delta + level
- * - queue: count, then per row ((index + 1) * 8 + level) where index 0 means
- *   "raw type ID follows"; first row's training start (0 = none); per row the
- *   training duration as a zig-zag correction to the duration predicted from
- *   the skill's rank and the stored attributes, + 1 (0 = no end). Durations are
- *   almost always exactly as predicted, so this costs ~1 byte a row instead of 3.
+ * - queue: length of SHARE_SKILL_INDEX when the share was made (row positions
+ *   depend on it, so a longer list in a newer viewer must not change them);
+ *   row count; rows whose level is not one above the skill's current level, as
+ *   (row index, level); then per row its position among the listed skills still
+ *   below V (1 byte, or 2 if there are 255+ such skills), where position ==
+ *   that count escapes to raw type ID + level; first row's training start
+ *   relative to the snapshot (0 = none); per row the training duration as a
+ *   zig-zag correction to the duration predicted from the skill's rank and the
+ *   stored attributes, + 1 (0 = no end).
  * - jump clones: location count, each as kind (0 text label, 1 station ID,
  *   2 structure ID) + value; clone count, each as location index, name
  *   (0 length = default "Jump Clone N"), implant count, then implants sorted
@@ -826,6 +830,7 @@ const ShareSnapshotCodec = (() => {
 
 		if (flags & FLAGS.queue) {
 			const rows = queueRows;
+			writeUint(out, skillIndex.length);
 			writeUint(out, rows.length);
 			const surprises = [];
 			const rowBytes = [];
@@ -967,6 +972,11 @@ const ShareSnapshotCodec = (() => {
 		}
 
 		if (flags & FLAGS.queue) {
+			// Use the skill list exactly as long as it was for the sharer: skills
+			// appended since then must not shift positions or the escape marker.
+			const listLength = readUint(state);
+			if (listLength > skillIndex.length) throw new Error('Share needs a newer skill list');
+			known = known.slice(0, listLength);
 			const count = readUint(state);
 			if (count > MAX_QUEUE) throw new Error('Too many queue rows');
 			const surprises = new Map();
@@ -988,7 +998,7 @@ const ShareSnapshotCodec = (() => {
 					const level = bytes[state.pos++];
 					if (!(level <= 5) || typeId <= 0) throw new Error('Invalid queue row');
 					const i = skillIndex.indexOf(typeId);
-					if (i >= 0) known[i] = level;
+					if (i >= 0 && i < listLength) known[i] = level;
 					queue.push({ type_id: typeId, level });
 					continue;
 				}
