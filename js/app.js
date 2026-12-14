@@ -671,7 +671,16 @@ function showShareSectionChecklistDialog(checklistState, defaults = getDefaultSh
 		createBtn.className = 'sq-btn sq-btn--primary';
 		createBtn.textContent = 'Create Share Link';
 
+		// Copies the link as Markdown, so forums (Discourse) and Discord show
+		// just the character's name instead of the full link.
+		const forumBtn = document.createElement('button');
+		forumBtn.type = 'button';
+		forumBtn.className = 'sq-btn sq-btn--info';
+		forumBtn.textContent = 'Copy for Forums';
+		forumBtn.title = 'Copies the link so the EVE forums and Discord show it as the character name';
+
 		actions.appendChild(cancelBtn);
+		actions.appendChild(forumBtn);
 		actions.appendChild(createBtn);
 		dialog.appendChild(actions);
 
@@ -696,6 +705,7 @@ function showShareSectionChecklistDialog(checklistState, defaults = getDefaultSh
 		const hasAnySelectedSection = () => Array.from(checkboxByKey.values()).some((input) => input.checked);
 		const syncCreateButtonState = () => {
 			createBtn.disabled = !hasAnySelectedSection();
+			forumBtn.disabled = createBtn.disabled;
 			if (createBtn.disabled) {
 				createBtn.title = 'Select at least one section to create a share link.';
 				createHint.classList.add('sq-share-dialog__hint--visible');
@@ -723,7 +733,11 @@ function showShareSectionChecklistDialog(checklistState, defaults = getDefaultSh
 		});
 		createBtn.addEventListener('click', () => {
 			if (createBtn.disabled) return;
-			cleanup(collectSelectedSections());
+			cleanup({ sections: collectSelectedSections(), forForums: false });
+		});
+		forumBtn.addEventListener('click', () => {
+			if (forumBtn.disabled) return;
+			cleanup({ sections: collectSelectedSections(), forForums: true });
 		});
 
 		document.addEventListener('keydown', onKeyDown);
@@ -771,20 +785,22 @@ function renderCharacterShareControls({ character, skills = [], queue = [], tota
 			clones: trainCached?.clones || [],
 			note: noteRecord.text
 		});
-		const selectedSections = await showShareSectionChecklistDialog(checklistState, getDefaultShareSections());
-		if (!selectedSections) return;
+		const choice = await showShareSectionChecklistDialog(checklistState, getDefaultShareSections());
+		if (!choice) return;
+		const selectedSections = choice.sections;
 
 		button.disabled = true;
 		const previousTitle = button.title;
 		button.title = 'Building share link...';
 		try {
 			const url = await buildCharacterShareUrl(character, shareSkills, shareQueue, shareTotalSP, selectedSections);
+			const text = choice.forForums ? formatShareLinkForForums(character?.name, url) : url;
 			if (navigator.clipboard?.writeText) {
-				await navigator.clipboard.writeText(url);
+				await navigator.clipboard.writeText(text);
 				button.title = 'Share link copied';
-				showToast('Share link copied to clipboard.', button);
+				showToast(choice.forForums ? 'Forum link copied. Paste it into the EVE forums or Discord.' : 'Share link copied to clipboard.', button);
 			} else {
-				window.prompt('Copy share URL', url);
+				window.prompt('Copy share URL', text);
 				button.title = 'Share link ready to copy';
 				showToast('Share link ready to copy.', button);
 			}
@@ -809,6 +825,13 @@ function renderCharacterShareControls({ character, skills = [], queue = [], tota
 	});
 
 	return button;
+}
+
+// Markdown link: the EVE forums (Discourse) and Discord show only the text.
+function formatShareLinkForForums(characterName, url) {
+	const name = String(characterName || '').trim() || 'Character';
+	const label = `${name} – SkillQ`.replace(/[\\[\]]/g, (ch) => `\\${ch}`);
+	return `[${label}](${url})`;
 }
 
 let toastHideTimer = null;

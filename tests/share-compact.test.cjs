@@ -396,3 +396,11 @@ test('format 4 links open from the home page; other home page hashes do not', ()
     assert.equal(ctx.isHomeShareLink(path, hash), false, `${path}${hash}`);
   }
 });
+
+test('forum links show only the character name', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(`${slice('function formatShareLinkForForums(', 'let toastHideTimer')}\nthis.f = formatShareLinkForForums;`, ctx);
+  assert.equal(ctx.f('Megan Pilot', 'https://skillq.net#4abc'), '[Megan Pilot – SkillQ](https://skillq.net#4abc)');
+  assert.equal(ctx.f('', 'https://skillq.net#4abc'), '[Character – SkillQ](https://skillq.net#4abc)');
+  assert.equal(ctx.f('a[b]', 'u'), '[a\\[b\\] – SkillQ](u)');
+});
