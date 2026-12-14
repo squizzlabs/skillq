@@ -1,0 +1,13 @@
+name = "skillq-share"
+main = "src/cloudflare.js"
+compatibility_date = "2026-12-01"
+
+# Create the store with: npx wrangler kv namespace create SHARES
+# and paste the id it prints here.
+[[kv_namespaces]]
+binding = "SHARES"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[vars]
+# Comma separated. The first entry is the fallback CORS origin.
+ALLOWED_ORIGINS = "https://skillq.net,http://localhost:22222"

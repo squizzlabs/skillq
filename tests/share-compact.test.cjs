@@ -207,3 +207,23 @@ test('real share is far shorter than the old format', async () => {
   assert.ok(payload.length < oldPayload.length * 0.5, `${payload.length} vs ${oldPayload.length}`);
   console.log(`Skills+queue payload: ${oldPayload.length} -> ${payload.length} characters`);
 });
+
+test('short links fall back to the full link whenever the store fails', async () => {
+  const code = slice('async function storeShareSnapshot(', 'async function fetchStoredShareSnapshot(');
+  const run = async (storeUrl, fetchImpl) => {
+    const ctx = vm.createContext({ console: { warn() {} }, JSON, String, SHARE_STORE_URL: storeUrl, fetch: fetchImpl,
+      window: { esi: { getAccessToken: async () => 'token' } } });
+    vm.runInContext(code, ctx);
+    return ctx.storeShareSnapshot('90000001', 'zAbcSIGSIG');
+  };
+  let sent = null;
+  const ok = async (url, init) => { sent = { url, init }; return new Response(JSON.stringify({ id: 'AbCd2345' }), { status: 201 }); };
+  assert.equal(await run('https://store.test', ok), 'AbCd2345');
+  assert.equal(sent.url, 'https://store.test/v1/shares');
+  assert.equal(sent.init.headers.Authorization, 'Bearer token');
+  assert.deepEqual(JSON.parse(sent.init.body), { characterId: '90000001', payload: 'zAbcSIGSIG' });
+  assert.equal(await run('', ok), null);
+  assert.equal(await run('https://store.test', async () => new Response('{}', { status: 500 })), null);
+  assert.equal(await run('https://store.test', async () => { throw new Error('offline'); }), null);
+  assert.equal(await run('https://store.test', async () => new Response(JSON.stringify({ id: '<x>' }), { status: 201 })), null);
+});

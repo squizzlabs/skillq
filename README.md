@@ -41,7 +41,7 @@ SkillQ can generate a snapshot link from a character overview page.
 > - **Notes are private by default**: the Notes share checkbox starts off and must be explicitly enabled for each link.
 > - **Expiry**: shares expire after 30 days.
 > - **Corporation binding**: shares invalidate if the character changes corporations.
-> - **Compact links**: new links (`skillq.net/s#...`) pack the whole snapshot into one compressed block, so they are roughly 70% shorter than before. Skills and implants are stored by position in fixed lists, clone locations as IDs, and queue times are predicted from skill rank and attributes. Unticking Jump Clones roughly halves the link again. Older links still open.
+> - **Compact links**: new links (`skillq.net/s#...`) pack the whole snapshot into one compressed block, so they are roughly 70% shorter than before. Skills and implants are stored by position in fixed lists, clone locations as IDs, and queue times are predicted from skill rank and attributes. Unticking Jump Clones roughly halves the link again. Older links still open. If the site is configured with a share store (see `share-store/README.md`), links become just `skillq.net/s/<id>`; the snapshot is kept for 30 days and the full link is used whenever the store is unavailable.
 > - **Tampering warning**: URL data can be edited by a user, so treat shared data as informational.
 
 ---

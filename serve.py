@@ -21,6 +21,7 @@ class SpaFallbackHandler(SimpleHTTPRequestHandler):
         "/char/",
         "/item/",
         "/share/",
+        "/s/",
     )
 
     SPA_ROUTE_EXACT = {
