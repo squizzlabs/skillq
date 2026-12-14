@@ -965,7 +965,9 @@ const ShareSnapshotCodec = (() => {
 				if (length > 1) stream.uniform(n - 2 ** (length - 1), 2 ** (length - 1));
 			},
 			text(name, value, maxBytes) {
-				const bytes = new TextEncoder().encode(String(value || '')).slice(0, maxBytes);
+				const bytes = new TextEncoder().encode(String(value || ''));
+				// Callers limit their text well below this; never cut it silently.
+				if (bytes.length > maxBytes) throw new Error('Share text is too long');
 				stream.uint(name, bytes.length);
 				for (const b of bytes) stream.uniform(b, 256);
 			},
@@ -1024,6 +1026,22 @@ const ShareSnapshotCodec = (() => {
 		return stream;
 	}
 
+	/**
+	 * 12-bit check of the rank and training attributes of every queued skill,
+	 * as the bundled skill data has them.
+	 */
+	const SKILL_CHECK_RANGE = 4096;
+	function skillDataCheck(rows, skillInfo) {
+		let hash = 0x811c9dc5;
+		for (const row of rows) {
+			const info = typeof skillInfo === 'function' ? skillInfo(Number(row.type_id)) : null;
+			for (const value of [row.type_id, info?.rank, info?.primary, info?.secondary]) {
+				hash = Math.imul(hash ^ (Number(value) || 0), 0x01000193) >>> 0;
+			}
+		}
+		return hash % SKILL_CHECK_RANGE;
+	}
+
 	const ATTRIBUTE_MIN = 10;
 	const ATTRIBUTE_SPAN = 32;
 	const MAX_TEXT = 1000;
@@ -1065,6 +1083,9 @@ const ShareSnapshotCodec = (() => {
 		if (base >= count) throw new Error('Invalid share data');
 		return base + s.uniform(Math.min(base, count - base));
 	}
+
+	// Cut by whole characters, never through the middle of an emoji.
+	const firstCharacters = (text, count) => Array.from(String(text || '')).slice(0, count).join('');
 
 	function moveToFront(list, value) {
 		const i = list.indexOf(value);
@@ -1186,6 +1207,9 @@ const ShareSnapshotCodec = (() => {
 				known[i] = level;
 				previous = i;
 			}
+			// Predicted durations come from the bundled skill data. If a skill's
+			// rank changes before the link is opened, refuse to show wrong times.
+			if (attributes) s.uniform(skillDataCheck(rows, skillInfo), SKILL_CHECK_RANGE);
 			const firstStart = rows.length ? Math.max(0, Number(rows[0].training_start) || 0) : 0;
 			s.bit('queueStarted', firstStart > 0);
 			if (firstStart > 0) s.uint('queueStart', zigzag(Number(snapshot.snapshotUnix) - firstStart));
@@ -1217,7 +1241,7 @@ const ShareSnapshotCodec = (() => {
 				const type = String(clone.locationType || '').toLowerCase();
 				if (id >= STATION_ID_BASE && type === 'station') return [LOCATION_KIND.station, id];
 				if (id > 0 && type === 'structure') return [LOCATION_KIND.structure, id];
-				return [LOCATION_KIND.label, String(clone.locationLabel || '').slice(0, 200)];
+				return [LOCATION_KIND.label, firstCharacters(clone.locationLabel, 200)];
 			});
 			// Unique locations, sorted so that station and structure IDs can be
 			// stored as steps from the previous one.
@@ -1246,7 +1270,7 @@ const ShareSnapshotCodec = (() => {
 				if (index === 0) s.uniform(location, locations.length);
 				else if (location !== previousLocationIndex) s.uniform(location < previousLocationIndex ? location : location - 1, locations.length - 1);
 				previousLocationIndex = location;
-				const name = String(clone.name || '').slice(0, 100);
+				const name = firstCharacters(clone.name, 100);
 				const customName = name !== '' && name !== `Jump Clone ${index + 1}`;
 				s.bit('cloneNamed', customName);
 				if (customName) s.text('cloneName', name, MAX_TEXT);
@@ -1380,6 +1404,12 @@ const ShareSnapshotCodec = (() => {
 				known[i] = level;
 				queue.push({ type_id: skillIndex[i], level });
 				previous = i;
+			}
+			if (attributes && (typeof skillInfo !== 'function' || queue.some((row) => !(Number(skillInfo(row.type_id)?.rank) > 0)))) {
+				throw new Error('Skill data needed to read this share is unavailable');
+			}
+			if (attributes && s.uniform(SKILL_CHECK_RANGE) !== skillDataCheck(queue, skillInfo)) {
+				throw new Error('Skill data changed since this share was made');
 			}
 			const firstStart = s.bit('queueStarted') ? result.snapshotUnix - unzigzag(s.uint('queueStart')) : 0;
 			let boundary = firstStart;

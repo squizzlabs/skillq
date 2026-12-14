@@ -362,3 +362,28 @@ test('implant list versions match the lists', () => {
     versions[v].forEach((length, slot) => assert.ok(length >= versions[v - 1][slot]));
   }
 });
+
+test('format 4 refuses to show queue times if skill ranks changed since the link was made', () => {
+  const ctx = context();
+  const index = ctx.SHARE_SKILL_INDEX;
+  const queue = [
+    { type_id: index[1], level: 3, training_start: 1797000000, training_end: 1797000500 },
+    { type_id: index[2], level: 5, training_end: 1797421990 }
+  ];
+  const snapshot = { characterId: 1, snapshotUnix: 1797000000, attributes: [20, 25, 25, 26, 30], queue };
+  const payload = ctx.encodeCompactSharePayload(snapshot, ctx.getShareSkillInfo);
+  const changed = (typeId) => {
+    const info = ctx.getShareSkillInfo(typeId);
+    return Number(typeId) === index[2] ? { ...info, rank: info.rank + 1 } : info;
+  };
+  assert.throws(() => ctx.decodeCompactSharePayload(payload, changed), /older skill data/);
+  assert.deepEqual(plain(ctx.decodeCompactSharePayload(payload, ctx.getShareSkillInfo).queue.map((r) => r.training_end)), [1797000500, 1797421990]);
+});
+
+test('format 4 never cuts text silently', () => {
+  const ctx = context();
+  const clones = [{ name: 'Jump Clone 1', locationLabel: '🚀'.repeat(200), implantTypeIds: [] }];
+  const decoded = plain(ctx.decodeCompactSharePayload(ctx.encodeCompactSharePayload({ characterId: 1, snapshotUnix: 1797000000, clones, notes: 'ü'.repeat(10000) })));
+  assert.equal(decoded.clones[0].locationLabel, '🚀'.repeat(200));
+  assert.equal(decoded.notes, 'ü'.repeat(10000));
+});

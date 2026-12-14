@@ -959,6 +959,9 @@ function decodeCompactSharePayload(payload, skillInfo = null) {
 	try {
 		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
 	} catch (err) {
+		if (/skill data changed/i.test(err?.message || '')) {
+			throw new Error('This link was made with older skill data, so its queue times cannot be shown exactly. Ask the owner for a new link.');
+		}
 		if (/skill data/i.test(err?.message || '')) {
 			throw new Error('Skill data for this share could not be loaded. Please reload the page.');
 		}
