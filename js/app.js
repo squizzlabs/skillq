@@ -48,6 +48,8 @@ const SIMPLEESI_GLOBAL_WHOAMI_PREFIX = 'simpleesi-global-whoami-';
 const SIMPLEESI_CHAR_KEY_PREFIX = 'simpleesi-';
 const SIMPLEESI_AUTHED_SUFFIX = '-authed_json';
 const SHARE_URL_VERSION = 1;
+const SHARE_COMPACT_URL_VERSION = 2;
+const SHARE_COMPACT_SIGNATURE_LENGTH = 6;
 const SHARE_LINK_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 const SHARE_EMPTY_SKILLS_TOKEN = 'none';
 const SHARE_SECTION_KEYS = {
@@ -243,7 +245,7 @@ async function main() {
 }
 
 function isSpaPath(pathname) {
-	return pathname === '/' || pathname === '/readme' || pathname === '/readme/' || pathname === '/share' || pathname === '/share/' || pathname.startsWith('/share/') || pathname === '/auth' || pathname === '/login' || pathname === '/login-check' || pathname === '/logout' || pathname === '/manage' || pathname === '/manage/' || pathname === '/settings' || pathname === '/settings/' || pathname === '/account' || pathname === '/account/' || pathname.startsWith('/char/') || pathname.startsWith('/item/');
+	return pathname === '/' || pathname === '/readme' || pathname === '/readme/' || pathname === '/share' || pathname === '/share/' || pathname.startsWith('/share/') || pathname === '/s' || pathname === '/s/' || pathname === '/auth' || pathname === '/login' || pathname === '/login-check' || pathname === '/logout' || pathname === '/manage' || pathname === '/manage/' || pathname === '/settings' || pathname === '/settings/' || pathname === '/account' || pathname === '/account/' || pathname.startsWith('/char/') || pathname.startsWith('/item/');
 }
 
 function initSpaNavigation() {
@@ -377,7 +379,7 @@ function parseRoute(pathname) {
 	if (cleaned === '/readme') {
 		return { name: 'readme' };
 	}
-	if (cleaned === '/share' || cleaned.startsWith('/share/')) {
+	if (cleaned === '/share' || cleaned.startsWith('/share/') || cleaned === '/s') {
 		return { name: 'share' };
 	}
 	if (parts[0] === 'char' && parts[2] === 'share' && parts.length >= 4) {
@@ -835,7 +837,7 @@ function showToast(message, anchorEl = null) {
 }
 
 async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0, selectedSections = null) {
-	if (typeof SkillUrlCodecSafe === 'undefined') {
+	if (typeof ShareSnapshotCodec === 'undefined' || typeof SHARE_SKILL_INDEX === 'undefined') {
 		throw new Error('Share codec is not available.');
 	}
 	const characterId = String(character?.character_id || '');
@@ -847,104 +849,130 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 	const selectedQueueSource = Array.isArray(queue) && queue.length > 0
 		? queue
 		: (Array.isArray(overviewCached?.queue) ? overviewCached.queue : []);
-	const queueRows = selectedQueueSource.slice(0, 25);
-	const normalizedSkills = Array.isArray(skills) ? skills : [];
+	const trainCached = await cacheGetCharacterData(getTrainCacheKey(characterId));
+	const snapshot = {
+		characterId: Number(characterId),
+		snapshotUnix: Math.floor(Date.now() / 1000),
+		attributes: getShareAttributes(trainCached)
+	};
 
-	// Encode each trained skill as a base record (current level, no timing)
-	const trainedRecords = normalizedSkills
-		.filter((s) => Number(s.typeID || 0) > 0)
-		.map((s) => ({
-			type_id: Number(s.typeID),
-			level: Math.max(0, Math.min(5, Number(s.level || 0)))
-		}));
-
-	// Encode each queue row as one record with compact timing:
-	// first row keeps absolute start; all rows store end delta to previous queue boundary.
-	let previousQueueEndUnix = 0;
-	const queueRecords = queueRows
-		.filter((row) => Number(row?.typeID || 0) > 0)
-		.map((row, index) => {
-			const record = {
+	if (sections[SHARE_SECTION_KEYS.overviewSkills]) {
+		snapshot.skills = (Array.isArray(skills) ? skills : [])
+			.filter((s) => Number(s.typeID || 0) > 0)
+			.map((s) => ({ type_id: Number(s.typeID), level: Number(s.level || 0) }));
+	}
+	if (sections[SHARE_SECTION_KEYS.skillQueue]) {
+		const toUnix = (date) => (date ? Math.floor(Date.parse(date) / 1000) || 0 : 0);
+		snapshot.queue = selectedQueueSource.slice(0, 25)
+			.filter((row) => Number(row?.typeID || 0) > 0)
+			.map((row) => ({
 				type_id: Number(row.typeID),
-				level: Math.max(0, Math.min(5, Number(row.level || 0)))
-			};
-			const startUnix = row.startDate ? Math.floor(Date.parse(row.startDate) / 1000) : 0;
-			const endUnix = row.endDate ? Math.floor(Date.parse(row.endDate) / 1000) : 0;
-
-			if (index === 0 && startUnix > 0) {
-				record.training_start = startUnix;
-			}
-
-			if (endUnix > 0) {
-				if (index === 0) {
-					record.training_end = Math.max(0, endUnix - (startUnix > 0 ? startUnix : endUnix));
-				} else if (previousQueueEndUnix > 0 && endUnix >= previousQueueEndUnix) {
-					record.training_end = Math.max(0, endUnix - previousQueueEndUnix);
-				} else {
-					// Fallback keeps queue entries decodable if API timings are incomplete.
-					record.training_end = endUnix;
-				}
-			}
-
-			if (!Object.prototype.hasOwnProperty.call(record, 'training_end')) {
-				record.training_end = 0;
-			}
-
-			if (endUnix > 0) {
-				previousQueueEndUnix = endUnix;
-			}
-			return record;
-		});
-
-	const selectedRecords = [
-		...(sections[SHARE_SECTION_KEYS.overviewSkills] ? trainedRecords : []),
-		...(sections[SHARE_SECTION_KEYS.skillQueue] ? queueRecords : [])
-	];
-	const encodedSkills = selectedRecords.length > 0
-		? await encodeShareSkillsPayload(selectedRecords)
-		: SHARE_EMPTY_SKILLS_TOKEN;
-	const shareContext = await getCharacterShareContext(characterId, { cacheOnly: true });
-	const encodedTotalSP = sections[SHARE_SECTION_KEYS.totalSkillPoints]
-		? encodeCompactInt(totalSP)
-		: '';
-	const balanceCents = Math.max(0, Math.round(Number(character?.balance || 0) * 100));
-	const encodedBalance = sections[SHARE_SECTION_KEYS.walletBalance]
-		? encodeCompactInt(balanceCents)
-		: '';
-	const snapshotUnix = Math.floor(Date.now() / 1000);
-	const encodedSnapshotUnix = encodeCompactInt(snapshotUnix);
-	let encodedJumpClones = '';
+				level: Number(row.level || 0),
+				training_start: toUnix(row.startDate),
+				training_end: toUnix(row.endDate)
+			}));
+	}
+	if (sections[SHARE_SECTION_KEYS.totalSkillPoints]) {
+		snapshot.totalSP = Math.max(0, Math.floor(Number(totalSP || 0)));
+	}
+	if (sections[SHARE_SECTION_KEYS.walletBalance]) {
+		snapshot.balanceCents = Math.max(0, Math.round(Number(character?.balance || 0) * 100));
+	}
 	if (sections[SHARE_SECTION_KEYS.jumpClones]) {
-		const trainCached = await cacheGetCharacterData(getTrainCacheKey(characterId));
 		const jumpClones = (Array.isArray(trainCached?.clones) ? trainCached.clones : [])
 			.filter((clone) => !clone?.isActive);
 		if (jumpClones.length === 0) {
 			throw new Error('Jump clone data is not available for this share.');
 		}
-		encodedJumpClones = await encodeShareJumpClonesPayload(jumpClones);
+		snapshot.clones = jumpClones.map((clone) => ({
+			name: clone?.name || '',
+			locationId: clone?.locationId || null,
+			locationType: clone?.locationType || '',
+			locationLabel: clone?.locationLabel || 'Unknown location',
+			implantTypeIds: (Array.isArray(clone?.implants) ? clone.implants : []).map((implant) => Number(implant?.typeID || 0))
+		}));
 	}
-	let encodedNotes = '';
 	if (sections[SHARE_SECTION_KEYS.notes]) {
 		const noteRecord = await getCharacterNoteRecord(characterId);
 		if (!noteRecord.text.trim()) {
 			throw new Error('Notes are not available for this share.');
 		}
-		encodedNotes = await encodeShareNotesPayload(noteRecord.text);
+		snapshot.notes = normalizeCharacterNoteText(noteRecord.text);
 	}
-	const signature = await createCharacterShareSignature(
-		shareContext,
-		encodedSkills,
-		encodedTotalSP,
-		encodedBalance,
-		encodedSnapshotUnix,
-		encodedJumpClones,
-		encodedNotes
-	);
-	const baseUrl = `${window.location.origin}/share/${encodeURIComponent(characterId)}#${encodedSkills}.${signature}.${encodedTotalSP}.${encodedBalance}.${encodedSnapshotUnix}`;
-	if (encodedNotes) {
-		return `${baseUrl}.${encodedJumpClones}.${encodedNotes}`;
+
+	const shareContext = await getCharacterShareContext(characterId, { cacheOnly: true });
+	// Without skill data the codec stores exact queue durations instead.
+	await ensureShareSkillDataLoaded();
+	const payload = encodeCompactSharePayload(snapshot, getShareSkillInfo);
+	const signature = await createCompactShareSignature(shareContext, payload);
+	return `${window.location.origin}/s#${payload}${signature}`;
+}
+
+// Character attributes (charisma, intelligence, memory, perception, willpower)
+// let the share predict queue durations instead of storing them.
+function getShareAttributes(trainCached) {
+	const rows = Array.isArray(trainCached?.implants) ? trainCached.implants : [];
+	const values = TRAINING_ATTRIBUTE_NAMES.map((name) => Math.round(Number(rows.find((row) => row?.attributeName === name)?.baseValue || 0)));
+	return values.every((value) => value > 0 && value < 256) ? values : undefined;
+}
+
+// Skill rank and training attributes, from the bundled SDE skill data. Must be
+// loaded (ensureLocalSdeDataLoaded) before encoding or decoding a share.
+function getShareSkillInfo(typeId) {
+	const info = localTypeInfoCache.get(String(typeId));
+	if (!info) return null;
+	return {
+		rank: _getDogmaValue(info, 275),
+		primary: _getDogmaValue(info, 180),
+		secondary: _getDogmaValue(info, 181)
+	};
+}
+
+// Compact share payload: 'z' + deflated snapshot, or 'r' + raw snapshot when
+// fflate could not load. Both are base64url.
+function encodeCompactSharePayload(snapshot, skillInfo = null) {
+	const raw = ShareSnapshotCodec.encode(snapshot, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
+	if (typeof window !== 'undefined' && typeof window.fflate?.deflateSync === 'function') {
+		const deflated = window.fflate.deflateSync(raw, { level: 9 });
+		if (deflated.length < raw.length) return `z${bytesToBase64Url(deflated)}`;
 	}
-	return encodedJumpClones ? `${baseUrl}.${encodedJumpClones}` : baseUrl;
+	return `r${bytesToBase64Url(raw)}`;
+}
+
+function getShareImplantSlots() {
+	return typeof SHARE_IMPLANT_SLOTS === 'undefined' ? null : SHARE_IMPLANT_SLOTS;
+}
+
+function decodeCompactSharePayload(payload, skillInfo = null) {
+	const text = String(payload || '');
+	let bytes = base64UrlToBytes(text.slice(1));
+	if (text[0] === 'z') {
+		if (typeof window.fflate?.inflateSync !== 'function') {
+			throw new Error('The share decoder could not be loaded. Please reload the page.');
+		}
+		bytes = window.fflate.inflateSync(bytes);
+	} else if (text[0] !== 'r') {
+		throw new Error('This shared link is invalid.');
+	}
+	try {
+		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
+	} catch (err) {
+		if (/skill data/i.test(err?.message || '')) {
+			throw new Error('Skill data for this share could not be loaded. Please reload the page.');
+		}
+		throw new Error('This shared link could not be decoded.');
+	}
+}
+
+async function createCompactShareSignature(shareContext, payload) {
+	const signatureText = [
+		`skillq-share-v${SHARE_COMPACT_URL_VERSION}`,
+		String(shareContext.character.character_id || ''),
+		String(shareContext.character.corporation_id || ''),
+		String(shareContext.corporationJoinDate || ''),
+		String(payload || '')
+	].join('|');
+	return (await sha256Base64Url(signatureText)).slice(0, SHARE_COMPACT_SIGNATURE_LENGTH);
 }
 
 async function renderCurrentNavbarForUtilityPage() {
@@ -1381,17 +1409,20 @@ async function hydrateSharedJumpClones(rows) {
 		await getTypeInfo(typeId)
 	])));
 
-	return (Array.isArray(rows) ? rows : []).map((clone, index) => ({
+	// Compact shares carry location IDs instead of names; resolve them here.
+	return Promise.all((Array.isArray(rows) ? rows : []).map(async (clone, index) => ({
 		cloneId: null,
 		name: String(clone?.name || '').trim() || `Jump Clone ${index + 1}`,
 		kind: 'Jump Clone',
 		isActive: false,
-		locationLabel: clone?.locationLabel || 'Unknown location',
+		locationLabel: clone?.locationId
+			? await getCloneLocationLabel(clone.locationId, clone.locationType)
+			: (clone?.locationLabel || 'Unknown location'),
 		implants: buildCloneImplantRows(clone?.implantTypeIds, implantInfoByTypeId)
-	}));
+	})));
 }
 
-async function hydrateSharedSkills(records) {
+async function hydrateSharedSkills(records, { absoluteQueueTimes = false } = {}) {
 	const typeInfos = new Map(await Promise.all(records.map(async (record) => [record.type_id, await getTypeInfo(record.type_id)])));
 	const groupIds = Array.from(new Set(Array.from(typeInfos.values()).map((info) => info?.group_id).filter(Boolean)));
 	const groupInfos = new Map(await Promise.all(groupIds.map(async (groupId) => [groupId, await getGroupInfo(groupId)])));
@@ -1410,7 +1441,8 @@ async function hydrateSharedSkills(records) {
 		}
 	}
 
-	const compactQueueTimes = normalizeSharedQueueTimings(queueEntryRecords);
+	// Compact (v2) shares already carry absolute times; only v1 rows are deltas.
+	const compactQueueTimes = absoluteQueueTimes ? queueEntryRecords : normalizeSharedQueueTimings(queueEntryRecords);
 
 	// Build queue display entries (one per original queue position, sorted by start time)
 	const queue = compactQueueTimes
@@ -1569,21 +1601,98 @@ function showSharedCharacterLoading(characterId) {
 	document.getElementById('skillq').classList.remove('d-none');
 }
 
-async function renderSharedCharacterPage() {
-	const shareData = parseSharedCharacterRoute();
-	const version = shareData.version;
+// Verifies and decodes a share link of either format into one shape.
+async function loadSharedSnapshot(shareData) {
+	if (shareData.version === SHARE_COMPACT_URL_VERSION) {
+		if (typeof ShareSnapshotCodec === 'undefined' || typeof SHARE_SKILL_INDEX === 'undefined') {
+			throw new Error('Share codec is not available.');
+		}
+		if (!shareData.compactPayload || shareData.signature.length !== SHARE_COMPACT_SIGNATURE_LENGTH) {
+			throw new Error('This shared link is missing required data.');
+		}
+		const skillDataLoaded = await ensureShareSkillDataLoaded();
+		const snapshot = decodeCompactSharePayload(shareData.compactPayload, skillDataLoaded ? getShareSkillInfo : null);
+		if (!(snapshot.characterId > 0)) {
+			throw new Error('This shared link is missing required data.');
+		}
+		const shareContext = await getCharacterShareContext(String(snapshot.characterId));
+		const expectedSignature = await createCompactShareSignature(shareContext, shareData.compactPayload);
+		if (expectedSignature !== shareData.signature) {
+			throw new Error('Sorry, that share link is invalid.');
+		}
+		validateSharedSnapshotTime(snapshot.snapshotUnix);
+		return {
+			shareContext,
+			snapshotUnix: snapshot.snapshotUnix,
+			totalSP: snapshot.totalSP ?? null,
+			balance: snapshot.balanceCents !== undefined ? snapshot.balanceCents / 100 : null,
+			records: [...(snapshot.skills || []), ...(snapshot.queue || [])],
+			absoluteQueueTimes: true,
+			jumpClones: snapshot.clones || null,
+			notes: snapshot.notes ?? null
+		};
+	}
+
+	if (shareData.version !== SHARE_URL_VERSION) {
+		throw new Error('This shared link uses an unsupported format version.');
+	}
 	const characterId = shareData.characterId;
+	if (!characterId || !shareData.signature) {
+		throw new Error('This shared link is missing required data.');
+	}
 	const encodedSkills = shareData.encodedSkills;
-	const providedSignature = shareData.signature;
 	const encodedTotalSP = shareData.encodedTotalSP;
 	const encodedBalance = shareData.encodedBalance;
 	const encodedSnapshotUnix = shareData.encodedSnapshotUnix;
 	const encodedJumpClones = shareData.encodedJumpClones || '';
 	const encodedNotes = shareData.encodedNotes || '';
-	const sharedTotalSP = decodeCompactInt(encodedTotalSP);
-	const hasSharedBalance = encodedBalance !== '';
-	const sharedBalance = decodeCompactInt(encodedBalance) / 100;
 	const snapshotUnix = decodeCompactInt(encodedSnapshotUnix);
+	validateSharedSnapshotTime(snapshotUnix);
+	if (typeof SkillUrlCodecSafe === 'undefined') {
+		throw new Error('Share codec is not available.');
+	}
+
+	const shareContext = await getCharacterShareContext(characterId);
+	const expectedSignature = await createCharacterShareSignature(
+		shareContext,
+		encodedSkills,
+		encodedTotalSP,
+		encodedBalance,
+		encodedSnapshotUnix,
+		encodedJumpClones,
+		encodedNotes
+	);
+	if (expectedSignature !== shareData.signature) {
+		throw new Error('Sorry, that share link is invalid.');
+	}
+
+	return {
+		shareContext,
+		snapshotUnix,
+		totalSP: encodedTotalSP !== '' ? decodeCompactInt(encodedTotalSP) : null,
+		balance: encodedBalance !== '' ? decodeCompactInt(encodedBalance) / 100 : null,
+		records: await decodeShareSkillsPayload(encodedSkills),
+		jumpClones: encodedJumpClones ? await decodeShareJumpClonesPayload(encodedJumpClones) : null,
+		notes: encodedNotes ? await decodeShareNotesPayload(encodedNotes) : null
+	};
+}
+
+function validateSharedSnapshotTime(snapshotUnix) {
+	if (!(snapshotUnix > 0)) {
+		throw new Error('This shared link is missing a snapshot timestamp and is no longer valid.');
+	}
+	const nowUnix = Math.floor(Date.now() / 1000);
+	if (snapshotUnix > nowUnix) {
+		throw new Error('This shared link snapshot timestamp is in the future and is invalid.');
+	}
+	if (nowUnix - snapshotUnix > SHARE_LINK_MAX_AGE_SECONDS) {
+		throw new Error('This shared link has expired (older than 30 days).');
+	}
+}
+
+async function renderSharedCharacterPage() {
+	const shareData = parseSharedCharacterRoute();
+	const characterId = shareData.characterId;
 
 	await renderCurrentNavbarForUtilityPage();
 	showSharedCharacterLoading(characterId || '');
@@ -1593,52 +1702,24 @@ async function renderSharedCharacterPage() {
 	page.className = 'sq-char-view';
 
 	try {
-		if (version !== SHARE_URL_VERSION) {
-			throw new Error('This shared link uses an unsupported format version.');
-		}
-		if (!characterId || !providedSignature) {
-			throw new Error('This shared link is missing required data.');
-		}
-		if (snapshotUnix <= 0) {
-			throw new Error('This shared link is missing a snapshot timestamp and is no longer valid.');
-		}
-		const nowUnix = Math.floor(Date.now() / 1000);
-		if (snapshotUnix > nowUnix) {
-			throw new Error('This shared link snapshot timestamp is in the future and is invalid.');
-		}
-		if (nowUnix - snapshotUnix > SHARE_LINK_MAX_AGE_SECONDS) {
-			throw new Error('This shared link has expired (older than 30 days).');
-		}
-		if (typeof SkillUrlCodecSafe === 'undefined') {
-			throw new Error('Share codec is not available.');
-		}
-
-		const shareContext = await getCharacterShareContext(characterId);
-		const expectedSignature = await createCharacterShareSignature(
-			shareContext,
-			encodedSkills,
-			encodedTotalSP,
-			encodedBalance,
-			encodedSnapshotUnix,
-			encodedJumpClones,
-			encodedNotes
-		);
-		if (expectedSignature !== providedSignature) {
-			throw new Error('Sorry, that share link is invalid.');
-		}
-
-		const decodedRecords = await decodeShareSkillsPayload(encodedSkills);
-		const decodedJumpClones = await decodeShareJumpClonesPayload(encodedJumpClones);
-		const sharedNotes = await decodeShareNotesPayload(encodedNotes);
+		const shared = await loadSharedSnapshot(shareData);
+		const shareContext = shared.shareContext;
+		const snapshotUnix = shared.snapshotUnix;
+		const hasSharedBalance = shared.balance !== null;
+		const hasJumpClones = shared.jumpClones !== null;
+		const hasNotes = shared.notes !== null;
+		const decodedRecords = shared.records;
+		const decodedJumpClones = shared.jumpClones || [];
+		const sharedNotes = shared.notes || '';
 		const [sharedData, sharedJumpClones] = await Promise.all([
-			hydrateSharedSkills(decodedRecords),
+			hydrateSharedSkills(decodedRecords, { absoluteQueueTimes: shared.absoluteQueueTimes === true }),
 			hydrateSharedJumpClones(decodedJumpClones)
 		]);
 		const trainingSummary = findSharedTrainingSummary(sharedData.queue);
 		const now = Date.now();
 		const sharedCharacter = {
 			...shareContext.character,
-			balance: hasSharedBalance ? sharedBalance : 0
+			balance: hasSharedBalance ? shared.balance : 0
 		};
 		const queueEmptyMs = sharedData.queue.length > 0
 			? Math.max(0, ...sharedData.queue.map((e) => Number(e.trainingEndMs || 0)))
@@ -1676,8 +1757,8 @@ async function renderSharedCharacterPage() {
 		addNotice(snapshotText);
 		addNotice('Only first 25 skills in skill queue are shown.');
 		addNotice('Skills considered completed are not shown in Skill Queue.');
-		if (encodedJumpClones) addNotice('Jump clones and their implants were included by the owner.');
-		if (encodedNotes) addNotice('Character notes were included by the owner.');
+		if (hasJumpClones) addNotice('Jump clones and their implants were included by the owner.');
+		if (hasNotes) addNotice('Character notes were included by the owner.');
 		addNotice('Share links invalidate if the character changes corporations.');
 		addNotice('Share links expire after 30 days.');
 		const lastNotice = document.createElement('li');
@@ -1687,17 +1768,17 @@ async function renderSharedCharacterPage() {
 		noticeList.appendChild(lastNotice);
 		notice.appendChild(noticeList);
 		page.appendChild(notice);
-		if (encodedNotes) {
+		if (hasNotes) {
 			page.appendChild(renderSharedCharacterNotes(sharedNotes));
 		}
 
 		page.appendChild(renderSharedCharSkills({
 			queue: sharedData.queue,
 			skills: sharedData.skills,
-			totalSP: sharedTotalSP,
-			hasSharedTotalSP: encodedTotalSP !== ''
+			totalSP: shared.totalSP || 0,
+			hasSharedTotalSP: shared.totalSP !== null
 		}));
-		if (encodedJumpClones) {
+		if (hasJumpClones) {
 			page.appendChild(renderCharClones({ clones: sharedJumpClones }));
 		}
 	} catch (err) {
@@ -1717,10 +1798,22 @@ function parseSharedCharacterRoute() {
 	const pathname = window.location.pathname.replace(/\/+$/, '') || '/share';
 	const parts = pathname.split('/').filter(Boolean);
 
-	// Current format: /share/<characterId>#<payload>
+	// Compact format: /s#<payload><signature>
+	if (parts[0] === 's' && parts.length === 1) {
+		const joined = window.location.hash.slice(1);
+		return {
+			version: SHARE_COMPACT_URL_VERSION,
+			characterId: '',
+			compactPayload: joined.slice(0, -SHARE_COMPACT_SIGNATURE_LENGTH),
+			signature: joined.slice(-SHARE_COMPACT_SIGNATURE_LENGTH)
+		};
+	}
+
+	// Older format: /share/<characterId>#<payload>
 	if (parts[0] === 'share' && parts.length === 2 && window.location.hash) {
 		const joined = window.location.hash.slice(1);
 		const segments = joined.split('.');
+
 		let encodedJumpClones = '';
 		let encodedNotes = '';
 		if (segments.length >= 7) {
@@ -4924,6 +5017,8 @@ async function buildCloneRows(clonesResponse, activeImplantTypeIds = [], implant
 		kind: 'Jump Clone',
 		isActive: false,
 		locationLabel: await getCloneLocationLabel(clone?.location_id, clone?.location_type),
+		locationId: Number(clone?.location_id || 0) || null,
+		locationType: String(clone?.location_type || ''),
 		implants: buildCloneImplantRows(clone?.implants, implantInfoByTypeId)
 	})));
 
@@ -5118,6 +5213,18 @@ async function getGroupInfo(groupId) {
 		groupInfoCache.set(normalizedGroupId, fallback);
 		return fallback;
 	}
+}
+
+// Loads the bundled skill data that compact share links need to predict queue
+// times. Returns false (after one retry) if it could not be loaded.
+async function ensureShareSkillDataLoaded() {
+	const loaded = () => typeof SHARE_SKILL_INDEX !== 'undefined'
+		&& SHARE_SKILL_INDEX.every((typeId) => localTypeInfoCache.has(String(typeId)));
+	await ensureLocalSdeDataLoaded();
+	if (loaded()) return true;
+	localSdeDataPromise = null;
+	await ensureLocalSdeDataLoaded();
+	return loaded();
 }
 
 async function ensureLocalSdeDataLoaded() {
