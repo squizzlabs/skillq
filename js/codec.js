@@ -615,3 +615,299 @@ console.log("encoded:", encoded);
 const decoded = SkillUrlCodecSafe.decode(encoded);
 console.log("decoded:", decoded);
 */
+
+/**
+ * ShareSnapshotCodec
+ *
+ * Binary layout for compact (v2) share links. Everything in a share (skills,
+ * queue, totals, jump clones and notes) is packed into one byte stream so it
+ * can be compressed once, instead of each section being base64'd separately.
+ *
+ * Layout (all integers are LEB128 varuints unless noted):
+ * - format version (= 2)
+ * - flags: 1 skills, 2 queue, 4 total SP, 8 wallet, 16 jump clones, 32 notes
+ * - snapshot unix time
+ * - [total SP] [wallet balance in cents]
+ * - skills: N, then N bytes, one per SHARE_SKILL_INDEX
+ *   entry (0 = not injected, 1-6 = level 0-5); then the count of extra skills
+ *   not in the index, each as zig-zag type ID delta + level
+ * - queue: count, then per row ((index + 1) * 8 + level) where index 0 means
+ *   "raw type ID follows"; first row's training start (0 = none); per row the
+ *   end time as zig-zag delta from the previous boundary + 1 (0 = no end)
+ * - jump clones: location count, each as kind (0 text label, 1 station ID,
+ *   2 structure ID) + value; clone count, each as location index, name
+ *   (0 length = default "Jump Clone N"), sorted implant type ID deltas
+ * - notes: UTF-8 byte length + bytes
+ */
+const ShareSnapshotCodec = (() => {
+	const VERSION = 2;
+	const FLAGS = { skills: 1, queue: 2, totalSP: 4, balance: 8, clones: 16, notes: 32 };
+	const LOCATION_KIND = { label: 0, station: 1, structure: 2 };
+	const MAX_QUEUE = 25;
+	const MAX_CLONES = 25;
+	const MAX_IMPLANTS = 20;
+
+	function writeUint(out, value) {
+		let n = Math.max(0, Math.floor(Number(value) || 0));
+		while (n >= 0x80) {
+			out.push((n % 0x80) | 0x80);
+			n = Math.floor(n / 0x80);
+		}
+		out.push(n);
+	}
+
+	function readUint(state) {
+		let result = 0;
+		let multiplier = 1;
+		for (let i = 0; i < 8; i += 1) {
+			if (state.pos >= state.bytes.length) throw new Error('Truncated share data');
+			const byte = state.bytes[state.pos++];
+			result += (byte & 0x7f) * multiplier;
+			if (byte < 0x80) return result;
+			multiplier *= 0x80;
+		}
+		throw new Error('Invalid share number');
+	}
+
+	const zigzag = (n) => (n >= 0 ? n * 2 : -n * 2 - 1);
+	const unzigzag = (n) => (n % 2 === 0 ? n / 2 : -(n + 1) / 2);
+
+	function writeText(out, text) {
+		const bytes = new TextEncoder().encode(String(text || ''));
+		writeUint(out, bytes.length);
+		for (const b of bytes) out.push(b);
+	}
+
+	function readText(state) {
+		const length = readUint(state);
+		if (state.pos + length > state.bytes.length) throw new Error('Truncated share text');
+		const text = new TextDecoder('utf-8', { fatal: true }).decode(state.bytes.subarray(state.pos, state.pos + length));
+		state.pos += length;
+		return text;
+	}
+
+	function skillIndexMap(skillIndex) {
+		const map = new Map();
+		skillIndex.forEach((typeId, index) => {
+			if (!map.has(typeId)) map.set(typeId, index);
+		});
+		return map;
+	}
+
+	/**
+	 * @param {object} snapshot
+	 *   { snapshotUnix, totalSP?, balanceCents?, skills?: [{type_id, level}],
+	 *     queue?: [{type_id, level, training_start?, training_end?}] (absolute unix),
+	 *     clones?: [{name, locationId?, locationType?, locationLabel, implantTypeIds}],
+	 *     notes? }
+	 *   A section is included when its key is present (not undefined).
+	 */
+	function encode(snapshot, skillIndex) {
+		const out = [VERSION];
+		const indexOf = skillIndexMap(skillIndex);
+		let flags = 0;
+		if (snapshot.skills !== undefined) flags |= FLAGS.skills;
+		if (snapshot.queue !== undefined) flags |= FLAGS.queue;
+		if (snapshot.totalSP !== undefined) flags |= FLAGS.totalSP;
+		if (snapshot.balanceCents !== undefined) flags |= FLAGS.balance;
+		if (snapshot.clones !== undefined) flags |= FLAGS.clones;
+		if (snapshot.notes !== undefined) flags |= FLAGS.notes;
+		writeUint(out, flags);
+		writeUint(out, snapshot.snapshotUnix);
+		if (flags & FLAGS.totalSP) writeUint(out, snapshot.totalSP);
+		if (flags & FLAGS.balance) writeUint(out, snapshot.balanceCents);
+
+		if (flags & FLAGS.skills) {
+			const levels = new Array(skillIndex.length).fill(0);
+			const extras = new Map();
+			for (const skill of snapshot.skills) {
+				const typeId = Number(skill.type_id);
+				const level = Math.max(0, Math.min(5, Number(skill.level) || 0));
+				if (!Number.isSafeInteger(typeId) || typeId <= 0) continue;
+				if (indexOf.has(typeId)) {
+					const i = indexOf.get(typeId);
+					levels[i] = Math.max(levels[i], level + 1);
+				} else {
+					extras.set(typeId, Math.max(extras.get(typeId) ?? 0, level));
+				}
+			}
+			// Trailing never-injected skills cost nothing.
+			let used = levels.length;
+			while (used > 0 && levels[used - 1] === 0) used -= 1;
+			writeUint(out, used);
+			// One byte per skill: wasteful raw, but byte-aligned runs compress far
+			// better than packed bits once the whole stream is deflated.
+			for (let i = 0; i < used; i += 1) out.push(levels[i]);
+			const extraRows = [...extras.entries()].sort((a, b) => a[0] - b[0]);
+			writeUint(out, extraRows.length);
+			let prev = 0;
+			for (const [typeId, level] of extraRows) {
+				writeUint(out, zigzag(typeId - prev));
+				out.push(level);
+				prev = typeId;
+			}
+		}
+
+		if (flags & FLAGS.queue) {
+			const rows = snapshot.queue.filter((r) => Number(r.type_id) > 0).slice(0, MAX_QUEUE);
+			writeUint(out, rows.length);
+			for (const row of rows) {
+				const typeId = Number(row.type_id);
+				const level = Math.max(0, Math.min(5, Number(row.level) || 0));
+				const ref = indexOf.has(typeId) ? indexOf.get(typeId) + 1 : 0;
+				writeUint(out, ref * 8 + level);
+				if (ref === 0) writeUint(out, typeId);
+			}
+			const firstStart = rows.length ? Math.max(0, Number(rows[0].training_start) || 0) : 0;
+			writeUint(out, firstStart);
+			let boundary = firstStart;
+			for (const row of rows) {
+				const end = Math.max(0, Number(row.training_end) || 0);
+				if (end > 0) {
+					writeUint(out, zigzag(end - boundary) + 1);
+					boundary = end;
+				} else {
+					writeUint(out, 0);
+				}
+			}
+		}
+
+		if (flags & FLAGS.clones) {
+			const clones = snapshot.clones.slice(0, MAX_CLONES);
+			const locations = [];
+			const locationKeys = new Map();
+			const cloneLocation = clones.map((clone) => {
+				const id = Number(clone.locationId) || 0;
+				const type = String(clone.locationType || '').toLowerCase();
+				let loc;
+				if (id > 0 && type === 'station') loc = [LOCATION_KIND.station, id];
+				else if (id > 0 && type === 'structure') loc = [LOCATION_KIND.structure, id];
+				else loc = [LOCATION_KIND.label, String(clone.locationLabel || '').slice(0, 200)];
+				const key = loc.join(':');
+				if (!locationKeys.has(key)) {
+					locationKeys.set(key, locations.length);
+					locations.push(loc);
+				}
+				return locationKeys.get(key);
+			});
+			writeUint(out, locations.length);
+			for (const [kind, value] of locations) {
+				out.push(kind);
+				if (kind === LOCATION_KIND.label) writeText(out, value);
+				else writeUint(out, value);
+			}
+			writeUint(out, clones.length);
+			clones.forEach((clone, index) => {
+				writeUint(out, cloneLocation[index]);
+				const name = String(clone.name || '').slice(0, 100);
+				writeText(out, name === `Jump Clone ${index + 1}` ? '' : name);
+				const implants = [...new Set((clone.implantTypeIds || [])
+					.map(Number)
+					.filter((id) => Number.isSafeInteger(id) && id > 0))]
+					.sort((a, b) => a - b)
+					.slice(0, MAX_IMPLANTS);
+				writeUint(out, implants.length);
+				let prev = 0;
+				for (const id of implants) {
+					writeUint(out, id - prev);
+					prev = id;
+				}
+			});
+		}
+
+		if (flags & FLAGS.notes) writeText(out, snapshot.notes);
+		return Uint8Array.from(out);
+	}
+
+	function decode(bytes, skillIndex) {
+		const state = { bytes, pos: 0 };
+		if (readUint(state) !== VERSION) throw new Error('Unsupported share format');
+		const flags = readUint(state);
+		const result = { snapshotUnix: readUint(state) };
+		if (flags & FLAGS.totalSP) result.totalSP = readUint(state);
+		if (flags & FLAGS.balance) result.balanceCents = readUint(state);
+
+		if (flags & FLAGS.skills) {
+			const used = readUint(state);
+			if (used > skillIndex.length) throw new Error('Share needs a newer skill list');
+			const skills = [];
+			if (state.pos + used > bytes.length) throw new Error('Truncated share skills');
+			for (let i = 0; i < used; i += 1) {
+				const value = bytes[state.pos++];
+				if (value > 6) throw new Error('Invalid skill level');
+				if (value > 0) skills.push({ type_id: skillIndex[i], level: value - 1 });
+			}
+			const extraCount = readUint(state);
+			let prev = 0;
+			for (let i = 0; i < extraCount; i += 1) {
+				prev += unzigzag(readUint(state));
+				const level = bytes[state.pos++];
+				if (!(level <= 5) || prev <= 0) throw new Error('Invalid extra skill');
+				skills.push({ type_id: prev, level });
+			}
+			result.skills = skills;
+		}
+
+		if (flags & FLAGS.queue) {
+			const count = readUint(state);
+			if (count > MAX_QUEUE) throw new Error('Too many queue rows');
+			const queue = [];
+			for (let i = 0; i < count; i += 1) {
+				const packed = readUint(state);
+				const ref = Math.floor(packed / 8);
+				const level = packed % 8;
+				if (level > 5 || ref > skillIndex.length) throw new Error('Invalid queue row');
+				const typeId = ref === 0 ? readUint(state) : skillIndex[ref - 1];
+				queue.push({ type_id: typeId, level });
+			}
+			const firstStart = readUint(state);
+			let boundary = firstStart;
+			queue.forEach((row, index) => {
+				// Each row starts where the previous one ended, like the live queue.
+				if (boundary > 0) row.training_start = boundary;
+				const encodedEnd = readUint(state);
+				if (encodedEnd > 0) {
+					boundary += unzigzag(encodedEnd - 1);
+					row.training_end = boundary;
+				}
+			});
+			result.queue = queue;
+		}
+
+		if (flags & FLAGS.clones) {
+			const locationCount = readUint(state);
+			const locations = [];
+			for (let i = 0; i < locationCount; i += 1) {
+				const kind = bytes[state.pos++];
+				if (kind === LOCATION_KIND.label) locations.push({ locationLabel: readText(state) });
+				else if (kind === LOCATION_KIND.station) locations.push({ locationId: readUint(state), locationType: 'station' });
+				else if (kind === LOCATION_KIND.structure) locations.push({ locationId: readUint(state), locationType: 'structure' });
+				else throw new Error('Invalid clone location');
+			}
+			const cloneCount = readUint(state);
+			if (cloneCount > MAX_CLONES) throw new Error('Too many clones');
+			const clones = [];
+			for (let i = 0; i < cloneCount; i += 1) {
+				const location = locations[readUint(state)];
+				if (!location) throw new Error('Invalid clone location');
+				const name = readText(state) || `Jump Clone ${i + 1}`;
+				const implantCount = readUint(state);
+				if (implantCount > MAX_IMPLANTS) throw new Error('Too many implants');
+				const implantTypeIds = [];
+				let prev = 0;
+				for (let j = 0; j < implantCount; j += 1) {
+					prev += readUint(state);
+					implantTypeIds.push(prev);
+				}
+				clones.push({ name, ...location, implantTypeIds });
+			}
+			result.clones = clones;
+		}
+
+		if (flags & FLAGS.notes) result.notes = readText(state);
+		if (state.pos !== bytes.length) throw new Error('Unexpected trailing share data');
+		return result;
+	}
+
+	return { VERSION, encode, decode };
+})();

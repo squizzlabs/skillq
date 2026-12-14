@@ -1,0 +1,113 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const root = path.join(__dirname, '..');
+const app = fs.readFileSync(path.join(root, 'js/app.js'), 'utf8');
+const slice = (from, to) => app.slice(app.indexOf(from), app.indexOf(to));
+const source = [
+  fs.readFileSync(path.join(root, 'js/share-skill-index.js'), 'utf8'),
+  fs.readFileSync(path.join(root, 'js/codec.js'), 'utf8'),
+  slice('function bytesToBase64Url(', 'async function encodeShareJumpClonesPayload('),
+  slice('function encodeCompactSharePayload(', 'async function createCompactShareSignature('),
+  'this.ShareSnapshotCodec = ShareSnapshotCodec; this.SHARE_SKILL_INDEX = SHARE_SKILL_INDEX;'
+].join('\n');
+
+function context() {
+  const window = {
+    fflate: {
+      deflateSync: (bytes) => new Uint8Array(zlib.deflateRawSync(bytes, { level: 9 })),
+      inflateSync: (bytes) => new Uint8Array(zlib.inflateRawSync(bytes))
+    }
+  };
+  const ctx = vm.createContext({ Buffer, Blob, Response, TextEncoder, TextDecoder, console, window,
+    CompressionStream, DecompressionStream, SHARE_EMPTY_SKILLS_TOKEN: 'none' });
+  vm.runInContext(source, ctx);
+  return ctx;
+}
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test('skill index has no duplicates', () => {
+  const { SHARE_SKILL_INDEX } = context();
+  assert.equal(new Set(SHARE_SKILL_INDEX).size, SHARE_SKILL_INDEX.length);
+  assert.ok(SHARE_SKILL_INDEX.length > 500);
+});
+
+test('round trips every section', () => {
+  const ctx = context();
+  const index = ctx.SHARE_SKILL_INDEX;
+  const snapshot = {
+    snapshotUnix: 1797000000,
+    totalSP: 262123456,
+    balanceCents: 987654321012,
+    skills: [{ type_id: index[0], level: 5 }, { type_id: index[10], level: 0 }, { type_id: 99999999, level: 3 }],
+    queue: [
+      { type_id: index[3], level: 4, training_start: 1797000100, training_end: 1797100000 },
+      { type_id: 99999999, level: 4, training_start: 0, training_end: 1797300000 },
+      { type_id: index[3], level: 5, training_start: 0, training_end: 0 }
+    ],
+    clones: [
+      { name: 'Jump Clone 1', locationId: 60003760, locationType: 'station', locationLabel: 'Jita', implantTypeIds: [10216, 9899, 0] },
+      { name: 'Hauler ✈', locationId: 1028750993915, locationType: 'structure', locationLabel: 'x', implantTypeIds: [] },
+      { name: 'Jump Clone 3', locationLabel: 'Legacy cached label', implantTypeIds: [27191] }
+    ],
+    notes: 'Fly safe o7 — ünïcode'
+  };
+  const decoded = plain(ctx.decodeCompactSharePayload(ctx.encodeCompactSharePayload(snapshot)));
+  assert.equal(decoded.snapshotUnix, snapshot.snapshotUnix);
+  assert.equal(decoded.totalSP, snapshot.totalSP);
+  assert.equal(decoded.balanceCents, snapshot.balanceCents);
+  assert.deepEqual(decoded.skills.sort((a, b) => a.type_id - b.type_id), plain(snapshot.skills).sort((a, b) => a.type_id - b.type_id));
+  assert.deepEqual(decoded.queue, [
+    { type_id: index[3], level: 4, training_start: 1797000100, training_end: 1797100000 },
+    { type_id: 99999999, level: 4, training_start: 1797100000, training_end: 1797300000 },
+    { type_id: index[3], level: 5, training_start: 1797300000 }
+  ]);
+  assert.deepEqual(decoded.clones, [
+    { name: 'Jump Clone 1', locationId: 60003760, locationType: 'station', implantTypeIds: [9899, 10216] },
+    { name: 'Hauler ✈', locationId: 1028750993915, locationType: 'structure', implantTypeIds: [] },
+    { name: 'Jump Clone 3', locationLabel: 'Legacy cached label', implantTypeIds: [27191] }
+  ]);
+  assert.equal(decoded.notes, snapshot.notes);
+});
+
+test('omitted sections stay omitted', () => {
+  const ctx = context();
+  const decoded = plain(ctx.decodeCompactSharePayload(ctx.encodeCompactSharePayload({ snapshotUnix: 1797000000, totalSP: 5 })));
+  assert.deepEqual(decoded, { snapshotUnix: 1797000000, totalSP: 5 });
+});
+
+test('works without fflate and rejects garbage', () => {
+  const ctx = context();
+  ctx.window.fflate = undefined;
+  const payload = ctx.encodeCompactSharePayload({ snapshotUnix: 1797000000, skills: [{ type_id: ctx.SHARE_SKILL_INDEX[5], level: 2 }] });
+  assert.equal(payload[0], 'r');
+  assert.equal(plain(ctx.decodeCompactSharePayload(payload)).skills[0].level, 2);
+  assert.throws(() => ctx.decodeCompactSharePayload('rAAAA'));
+  assert.throws(() => ctx.decodeCompactSharePayload(payload + 'AA'));
+});
+
+test('real share is far shorter than the old format', async () => {
+  const ctx = context();
+  const original = fs.readFileSync(path.join(__dirname, 'fixtures/share-skills.txt'), 'utf8').trim();
+  const records = await ctx.decodeShareSkillsPayload(original);
+  const oldPayload = await ctx.encodeShareSkillsPayload(records);
+  const timed = records.filter((r) => r.training_end != null);
+  let boundary = timed[0]?.training_start || 0;
+  const queue = timed.map((r, i) => {
+    const end = i === 0 ? r.training_start + r.training_end : boundary + r.training_end;
+    boundary = end;
+    return { ...r, training_end: end };
+  });
+  const payload = ctx.encodeCompactSharePayload({
+    snapshotUnix: 1797000000,
+    skills: records.filter((r) => r.training_end == null),
+    queue
+  });
+  const decoded = ctx.decodeCompactSharePayload(payload);
+  assert.equal(decoded.skills.length + decoded.queue.length, records.length);
+  assert.ok(payload.length < oldPayload.length * 0.5, `${payload.length} vs ${oldPayload.length}`);
+  console.log(`Skills+queue payload: ${oldPayload.length} -> ${payload.length} characters`);
+});

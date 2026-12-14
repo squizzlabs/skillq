@@ -41,6 +41,7 @@ SkillQ can generate a snapshot link from a character overview page.
 > - **Notes are private by default**: the Notes share checkbox starts off and must be explicitly enabled for each link.
 > - **Expiry**: shares expire after 30 days.
 > - **Corporation binding**: shares invalidate if the character changes corporations.
+> - **Compact links**: new links pack the whole snapshot into one compressed block (skills are stored as one level per known skill, clone locations as IDs), so they are roughly 60% shorter than before. Older links still open.
 > - **Tampering warning**: URL data can be edited by a user, so treat shared data as informational.
 
 ---
