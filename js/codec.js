@@ -643,11 +643,13 @@ console.log("decoded:", decoded);
  *   relative to the snapshot (0 = none); per row the training duration as a
  *   zig-zag correction to the duration predicted from the skill's rank and the
  *   stored attributes, + 1 (0 = no end).
- * - jump clones: location count, each as kind (0 text label, 1 station ID,
- *   2 structure ID) + value; clone count, each as location index, name
- *   (0 length = default "Jump Clone N"), implant count, then implants sorted
- *   by their SHARE_IMPLANT_INDEX position, each as (position delta + 1), or
- *   0 followed by the raw type ID for implants missing from that list
+ * - jump clones: location count, each as kind (0 text label, 1 station ID
+ *   minus 60,000,000, 2 structure ID) + value; clone count; then a bit stream with, per clone:
+ *   location index, "custom name" bit, "extra implants" bit, and for each of
+ *   the 10 implant slots a "filled" bit, then either a "same implant as the
+ *   last clone with this slot filled" bit or the implant's position in
+ *   SHARE_IMPLANT_SLOTS (fixed bits per slot). Then custom names, then extra
+ *   implants (ones not in the slot lists) as count + raw type IDs.
  * - notes: UTF-8 byte length + bytes
  */
 const ShareSnapshotCodec = (() => {
@@ -703,7 +705,69 @@ const ShareSnapshotCodec = (() => {
 		return value;
 	}
 
+	function bitWriter() {
+		const bytes = [];
+		let acc = 0;
+		let count = 0;
+		return {
+			write(value, width) {
+				for (let i = 0; i < width; i += 1) {
+					acc |= ((value >> i) & 1) << count;
+					count += 1;
+					if (count === 8) {
+						bytes.push(acc);
+						acc = 0;
+						count = 0;
+					}
+				}
+			},
+			finish() {
+				if (count > 0) bytes.push(acc);
+				return bytes;
+			}
+		};
+	}
+
+	function bitReader(state) {
+		let acc = 0;
+		let count = 0;
+		return {
+			read(width) {
+				let value = 0;
+				for (let i = 0; i < width; i += 1) {
+					if (count === 0) {
+						if (state.pos >= state.bytes.length) throw new Error('Truncated share data');
+						acc = state.bytes[state.pos++];
+						count = 8;
+					}
+					value |= (acc & 1) << i;
+					acc >>= 1;
+					count -= 1;
+				}
+				return value;
+			}
+		};
+	}
+
+	const bitsFor = (n) => (n <= 1 ? 0 : Math.ceil(Math.log2(n)));
+	const SLOT_COUNT = 10;
+
+	/** typeId -> [slot, position] for implants that fit their slot's bit width. */
+	function implantSlotMapFor(implantSlots) {
+		const map = new Map();
+		for (let slot = 1; slot <= SLOT_COUNT; slot += 1) {
+			const list = implantSlots?.lists?.[slot] || [];
+			const capacity = 2 ** (implantSlots?.bits?.[slot] || 0);
+			list.forEach((typeId, position) => {
+				if (position < capacity && !map.has(typeId)) map.set(typeId, [slot, position]);
+			});
+		}
+		return map;
+	}
+
 	const LOCATION_KIND = { label: 0, station: 1, structure: 2 };
+	// NPC station IDs start at 60,000,000; storing the offset saves 2 bytes each.
+	const STATION_ID_BASE = 60000000;
 	const MAX_QUEUE = 25;
 	const MAX_CLONES = 25;
 	const MAX_IMPLANTS = 20;
@@ -763,9 +827,9 @@ const ShareSnapshotCodec = (() => {
 	 *     notes? }
 	 *   A section is included when its key is present (not undefined).
 	 */
-	function encode(snapshot, skillIndex, skillInfo = null, implantIndex = []) {
+	function encode(snapshot, skillIndex, skillInfo = null, implantSlots = null) {
 		const out = [VERSION];
-		const implantIndexOf = skillIndexMap(implantIndex);
+		const implantSlotMap = implantSlotMapFor(implantSlots);
 		writeUint(out, snapshot.characterId);
 		const indexOf = skillIndexMap(skillIndex);
 		let flags = 0;
@@ -888,7 +952,7 @@ const ShareSnapshotCodec = (() => {
 				const id = Number(clone.locationId) || 0;
 				const type = String(clone.locationType || '').toLowerCase();
 				let loc;
-				if (id > 0 && type === 'station') loc = [LOCATION_KIND.station, id];
+				if (id >= STATION_ID_BASE && type === 'station') loc = [LOCATION_KIND.station, id];
 				else if (id > 0 && type === 'structure') loc = [LOCATION_KIND.structure, id];
 				else loc = [LOCATION_KIND.label, String(clone.locationLabel || '').slice(0, 200)];
 				const key = loc.join(':');
@@ -902,37 +966,60 @@ const ShareSnapshotCodec = (() => {
 			for (const [kind, value] of locations) {
 				out.push(kind);
 				if (kind === LOCATION_KIND.label) writeText(out, value);
+				else if (kind === LOCATION_KIND.station) writeUint(out, value - STATION_ID_BASE);
 				else writeUint(out, value);
 			}
 			writeUint(out, clones.length);
+			const bits = bitWriter();
+			const locationBits = bitsFor(locations.length);
+			const lastInSlot = new Array(SLOT_COUNT + 1).fill(null);
+			const names = [];
+			const extras = [];
 			clones.forEach((clone, index) => {
-				writeUint(out, cloneLocation[index]);
+				bits.write(cloneLocation[index], locationBits);
 				const name = String(clone.name || '').slice(0, 100);
-				writeText(out, name === `Jump Clone ${index + 1}` ? '' : name);
+				const customName = name !== '' && name !== `Jump Clone ${index + 1}`;
+				bits.write(customName ? 1 : 0, 1);
+				if (customName) names.push(name);
 				const implants = [...new Set((clone.implantTypeIds || [])
 					.map(Number)
 					.filter((id) => Number.isSafeInteger(id) && id > 0))]
 					.slice(0, MAX_IMPLANTS);
-				const known = implants.filter((id) => implantIndexOf.has(id)).map((id) => implantIndexOf.get(id)).sort((a, b) => a - b);
-				const unknown = implants.filter((id) => !implantIndexOf.has(id)).sort((a, b) => a - b);
-				writeUint(out, implants.length);
-				let prev = -1;
-				for (const position of known) {
-					writeUint(out, position - prev);
-					prev = position;
+				const bySlot = new Array(SLOT_COUNT + 1).fill(null);
+				const extra = [];
+				for (const id of implants) {
+					const hit = implantSlotMap.get(id);
+					if (hit && bySlot[hit[0]] === null) bySlot[hit[0]] = hit[1];
+					else extra.push(id);
 				}
-				for (const id of unknown) {
-					writeUint(out, 0);
-					writeUint(out, id);
+				bits.write(extra.length > 0 ? 1 : 0, 1);
+				if (extra.length > 0) extras.push(extra.sort((a, b) => a - b));
+				for (let slot = 1; slot <= SLOT_COUNT; slot += 1) {
+					const position = bySlot[slot];
+					bits.write(position === null ? 0 : 1, 1);
+					if (position === null) continue;
+					if (lastInSlot[slot] !== null) {
+						const same = lastInSlot[slot] === position;
+						bits.write(same ? 1 : 0, 1);
+						if (same) continue;
+					}
+					bits.write(position, implantSlots.bits[slot]);
+					lastInSlot[slot] = position;
 				}
 			});
+			for (const b of bits.finish()) out.push(b);
+			for (const name of names) writeText(out, name);
+			for (const extra of extras) {
+				writeUint(out, extra.length);
+				for (const id of extra) writeUint(out, id);
+			}
 		}
 
 		if (flags & FLAGS.notes) writeText(out, snapshot.notes);
 		return Uint8Array.from(out);
 	}
 
-	function decode(bytes, skillIndex, skillInfo = null, implantIndex = []) {
+	function decode(bytes, skillIndex, skillInfo = null, implantSlots = null) {
 		const state = { bytes, pos: 0 };
 		if (readUint(state) !== VERSION) throw new Error('Unsupported share format');
 		const characterId = readUint(state);
@@ -1038,33 +1125,46 @@ const ShareSnapshotCodec = (() => {
 			for (let i = 0; i < locationCount; i += 1) {
 				const kind = bytes[state.pos++];
 				if (kind === LOCATION_KIND.label) locations.push({ locationLabel: readText(state) });
-				else if (kind === LOCATION_KIND.station) locations.push({ locationId: readUint(state), locationType: 'station' });
+				else if (kind === LOCATION_KIND.station) locations.push({ locationId: readUint(state) + STATION_ID_BASE, locationType: 'station' });
 				else if (kind === LOCATION_KIND.structure) locations.push({ locationId: readUint(state), locationType: 'structure' });
 				else throw new Error('Invalid clone location');
 			}
 			const cloneCount = readUint(state);
 			if (cloneCount > MAX_CLONES) throw new Error('Too many clones');
-			const clones = [];
+			const bits = bitReader(state);
+			const locationBits = bitsFor(locations.length);
+			const lastInSlot = new Array(SLOT_COUNT + 1).fill(null);
+			const rows = [];
 			for (let i = 0; i < cloneCount; i += 1) {
-				const location = locations[readUint(state)];
+				const location = locations[bits.read(locationBits)];
 				if (!location) throw new Error('Invalid clone location');
-				const name = readText(state) || `Jump Clone ${i + 1}`;
-				const implantCount = readUint(state);
-				if (implantCount > MAX_IMPLANTS) throw new Error('Too many implants');
+				const customName = bits.read(1) === 1;
+				const hasExtras = bits.read(1) === 1;
 				const implantTypeIds = [];
-				let prev = -1;
-				for (let j = 0; j < implantCount; j += 1) {
-					const step = readUint(state);
-					if (step === 0) {
-						implantTypeIds.push(readUint(state));
-						continue;
+				for (let slot = 1; slot <= SLOT_COUNT; slot += 1) {
+					if (bits.read(1) === 0) continue;
+					let position = lastInSlot[slot];
+					if (position === null || bits.read(1) === 0) {
+						position = bits.read(implantSlots?.bits?.[slot] || 0);
 					}
-					prev += step;
-					if (prev >= implantIndex.length) throw new Error('Share needs a newer implant list');
-					implantTypeIds.push(implantIndex[prev]);
+					const typeId = implantSlots?.lists?.[slot]?.[position];
+					if (!typeId) throw new Error('Share needs a newer implant list');
+					implantTypeIds.push(typeId);
+					lastInSlot[slot] = position;
 				}
-				clones.push({ name, ...location, implantTypeIds });
+				rows.push({ location, customName, hasExtras, implantTypeIds });
 			}
+			const clones = rows.map((row, i) => ({
+				name: row.customName ? readText(state) : `Jump Clone ${i + 1}`,
+				...row.location,
+				implantTypeIds: row.implantTypeIds
+			}));
+			rows.forEach((row, i) => {
+				if (!row.hasExtras) return;
+				const count = readUint(state);
+				if (count > MAX_IMPLANTS) throw new Error('Too many implants');
+				for (let j = 0; j < count; j += 1) clones[i].implantTypeIds.push(readUint(state));
+			});
 			result.clones = clones;
 		}
 

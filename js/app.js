@@ -931,7 +931,7 @@ function getShareSkillInfo(typeId) {
 // Compact share payload: 'z' + deflated snapshot, or 'r' + raw snapshot when
 // fflate could not load. Both are base64url.
 function encodeCompactSharePayload(snapshot, skillInfo = null) {
-	const raw = ShareSnapshotCodec.encode(snapshot, SHARE_SKILL_INDEX, skillInfo, getShareImplantIndex());
+	const raw = ShareSnapshotCodec.encode(snapshot, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
 	if (typeof window !== 'undefined' && typeof window.fflate?.deflateSync === 'function') {
 		const deflated = window.fflate.deflateSync(raw, { level: 9 });
 		if (deflated.length < raw.length) return `z${bytesToBase64Url(deflated)}`;
@@ -939,8 +939,8 @@ function encodeCompactSharePayload(snapshot, skillInfo = null) {
 	return `r${bytesToBase64Url(raw)}`;
 }
 
-function getShareImplantIndex() {
-	return typeof SHARE_IMPLANT_INDEX === 'undefined' ? [] : SHARE_IMPLANT_INDEX;
+function getShareImplantSlots() {
+	return typeof SHARE_IMPLANT_SLOTS === 'undefined' ? null : SHARE_IMPLANT_SLOTS;
 }
 
 function decodeCompactSharePayload(payload, skillInfo = null) {
@@ -955,7 +955,7 @@ function decodeCompactSharePayload(payload, skillInfo = null) {
 		throw new Error('This shared link is invalid.');
 	}
 	try {
-		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX, skillInfo, getShareImplantIndex());
+		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
 	} catch (err) {
 		if (/skill data/i.test(err?.message || '')) {
 			throw new Error('Skill data for this share could not be loaded. Please reload the page.');
