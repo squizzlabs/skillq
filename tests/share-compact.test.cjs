@@ -15,6 +15,7 @@ const source = [
   slice('function encodeCompactSharePayload(', 'async function createCompactShareSignature('),
   slice('function getShareSkillInfo(', '// Compact share payload'),
   'function _getDogmaValue(typeInfo, attributeId) { const e = (typeInfo?.dogma_attributes || []).find((a) => Number(a.attribute_id) === Number(attributeId)); return e ? Number(e.value) : null; }',
+  slice('const SHARE_STREAM_MARKER', 'const SHARE_LINK_MAX_AGE_SECONDS'),
   'this.ShareSnapshotCodec = ShareSnapshotCodec; this.SHARE_SKILL_INDEX = SHARE_SKILL_INDEX; this.SHARE_IMPLANT_SLOTS = SHARE_IMPLANT_SLOTS;'
 ].join('\n');
 
@@ -195,10 +196,11 @@ test('works without fflate and rejects garbage', () => {
   const ctx = context();
   ctx.window.fflate = undefined;
   const payload = ctx.encodeCompactSharePayload({ characterId: 7, snapshotUnix: 1797000000, skills: [{ type_id: ctx.SHARE_SKILL_INDEX[5], level: 2 }] });
-  assert.equal(payload[0], 'r');
+  assert.equal(payload[0], '4');
   assert.equal(plain(ctx.decodeCompactSharePayload(payload)).skills[0].level, 2);
   assert.throws(() => ctx.decodeCompactSharePayload('rAAAA'));
-  assert.throws(() => ctx.decodeCompactSharePayload(payload + 'AA'));
+  assert.throws(() => ctx.decodeCompactSharePayload('xAAAA'), /invalid/);
+  // Format 4 has no end marker; the link's signature catches altered payloads.
 });
 
 test('real share is far shorter than the old format', async () => {
@@ -266,4 +268,97 @@ test('links made with the first compact format (version 2) still decode', () => 
   assert.equal(bytes[0], 2);
   const decoded = plain(ctx.ShareSnapshotCodec.decode(bytes, ctx.SHARE_SKILL_INDEX, ctx.getShareSkillInfo, ctx.SHARE_IMPLANT_SLOTS));
   assert.deepEqual(decoded, fixture.decoded);
+});
+
+test('links made with format 3 still decode', () => {
+  const ctx = context();
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/share-v3.json'), 'utf8'));
+  const bytes = new Uint8Array(Buffer.from(fixture.bytes, 'base64'));
+  assert.equal(bytes[0], 3);
+  const decoded = plain(ctx.ShareSnapshotCodec.decode(bytes, ctx.SHARE_SKILL_INDEX, ctx.getShareSkillInfo, ctx.SHARE_IMPLANT_SLOTS));
+  assert.deepEqual(decoded, fixture.decoded);
+  // Format 3 links were 'r' (raw) payloads.
+  const viaApp = plain(ctx.decodeCompactSharePayload(`r${ctx.bytesToBase64Url(bytes)}`, ctx.getShareSkillInfo));
+  assert.deepEqual(viaApp, fixture.decoded);
+});
+
+test('format 4 round trips the real share exactly, far shorter than format 3', () => {
+  const ctx = context();
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/share-v3.json'), 'utf8'));
+  const snapshot = fixture.decoded;
+  const payload = ctx.encodeCompactSharePayload(snapshot, ctx.getShareSkillInfo);
+  const decoded = plain(ctx.decodeCompactSharePayload(payload, ctx.getShareSkillInfo));
+  const sortClones = (clones) => clones.map((c) => ({ ...c, implantTypeIds: [...c.implantTypeIds].sort((a, b) => a - b) }));
+  assert.deepEqual({ ...decoded, clones: sortClones(decoded.clones) }, { ...snapshot, clones: sortClones(snapshot.clones) });
+  const v3Length = Math.ceil((Buffer.from(fixture.bytes, 'base64').length * 4) / 3) + 1;
+  assert.ok(payload.length < v3Length * 0.8, `${payload.length} vs ${v3Length}`);
+  console.log(`Real share payload: ${v3Length} -> ${payload.length} characters`);
+});
+
+test('format 4 keeps unusual values exactly', () => {
+  const ctx = context();
+  const index = ctx.SHARE_SKILL_INDEX;
+  const slots = ctx.SHARE_IMPLANT_SLOTS;
+  const snapshot = {
+    characterId: 2147483647,
+    snapshotUnix: 1767225600,
+    attributes: [5, 255, 41, 42, 10],
+    totalSP: 0,
+    balanceCents: 2 ** 53 - 1,
+    skills: [{ type_id: index[0], level: 0 }, { type_id: index[index.length - 1], level: 5 }, { type_id: 99999999, level: 0 }, { type_id: 100000005, level: 5 }],
+    queue: [
+      // Repeat of the same skill, a level that skips ahead, an escape and a paused row.
+      { type_id: index[0], level: 1, training_start: 1767225000, training_end: 1767226000 },
+      { type_id: index[0], level: 2, training_end: 1767300000 },
+      { type_id: index[0], level: 5, training_end: 1767400000 },
+      { type_id: index[index.length - 1], level: 5, training_end: 1767500000 },
+      { type_id: 123, level: 3, training_end: 0 }
+    ],
+    clones: [
+      { name: 'Jump Clone 1', locationId: 1050000000000, locationType: 'structure', implantTypeIds: slots.lists.slice(1).map((list) => list[list.length - 1]) },
+      { name: '', locationId: 1029000000000, locationType: 'structure', implantTypeIds: slots.lists.slice(1).map((list) => list[0]) },
+      { name: 'Clone 3 🚀', locationId: 61000000, locationType: 'station', implantTypeIds: slots.lists.slice(1).map((list) => list[list.length - 1]) },
+      { name: 'Jump Clone 4', locationLabel: 'Unknown location', implantTypeIds: [99999998, 99999997] }
+    ],
+    notes: ''
+  };
+  const raw = ctx.ShareSnapshotCodec.encode(snapshot, index, ctx.getShareSkillInfo, slots);
+  const decoded = plain(ctx.ShareSnapshotCodec.decode(raw, index, ctx.getShareSkillInfo, slots));
+  assert.equal(decoded.characterId, snapshot.characterId);
+  assert.equal(decoded.balanceCents, snapshot.balanceCents);
+  assert.equal(decoded.totalSP, 0);
+  assert.equal(decoded.notes, '');
+  assert.deepEqual(decoded.skills.sort((a, b) => a.type_id - b.type_id), plain(snapshot.skills).sort((a, b) => a.type_id - b.type_id));
+  assert.deepEqual(decoded.queue.map((r) => [r.type_id, r.level, r.training_end]), snapshot.queue.map((r) => [r.type_id, r.level, r.training_end]));
+  assert.deepEqual(decoded.clones.map((c) => c.name), ['Jump Clone 1', 'Jump Clone 2', 'Clone 3 🚀', 'Jump Clone 4']);
+  assert.deepEqual(decoded.clones.map((c) => c.locationId ?? c.locationLabel), [1050000000000, 1029000000000, 61000000, 'Unknown location']);
+  const sort = (ids) => [...ids].sort((a, b) => a - b);
+  assert.deepEqual(decoded.clones.map((c) => sort(c.implantTypeIds)), snapshot.clones.map((c) => sort(c.implantTypeIds)));
+});
+
+test('format 4 clones read the same after the implant lists grow', () => {
+  const ctx = context();
+  const slots = ctx.SHARE_IMPLANT_SLOTS;
+  const clones = [
+    { name: 'Jump Clone 1', locationId: 60003760, locationType: 'station', implantTypeIds: [slots.lists[1][3], slots.lists[2][3], slots.lists[6][40]] },
+    { name: 'Jump Clone 2', locationId: 60003760, locationType: 'station', implantTypeIds: [slots.lists[1][3], slots.lists[2][4]] }
+  ];
+  const raw = ctx.ShareSnapshotCodec.encode({ characterId: 1, snapshotUnix: 1797000000, clones }, ctx.SHARE_SKILL_INDEX, null, slots);
+  // New implants appended to every slot, with type IDs right next to the old ones.
+  const lists = slots.lists.map((list, slot) => (slot === 0 ? list : [...list, ...list.map((id) => id + 1)]));
+  const grown = { bits: slots.bits, lists, versions: [...slots.versions, lists.map((list) => list.length)] };
+  const decoded = plain(ctx.ShareSnapshotCodec.decode(raw, ctx.SHARE_SKILL_INDEX, null, grown));
+  assert.deepEqual(decoded.clones.map((c) => c.implantTypeIds), clones.map((c) => c.implantTypeIds));
+  // A link from a newer list than the viewer has asks for a reload.
+  const newer = ctx.ShareSnapshotCodec.encode({ characterId: 1, snapshotUnix: 1797000000, clones }, ctx.SHARE_SKILL_INDEX, null, grown);
+  assert.throws(() => ctx.ShareSnapshotCodec.decode(newer, ctx.SHARE_SKILL_INDEX, null, slots), /newer implant list/);
+});
+
+test('implant list versions match the lists', () => {
+  const { SHARE_IMPLANT_SLOTS } = context();
+  const { versions, lists } = SHARE_IMPLANT_SLOTS;
+  assert.deepEqual(plain(versions[versions.length - 1]), plain(lists.map((list) => list.length)));
+  for (let v = 1; v < versions.length; v += 1) {
+    versions[v].forEach((length, slot) => assert.ok(length >= versions[v - 1][slot]));
+  }
 });

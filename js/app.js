@@ -50,6 +50,8 @@ const SIMPLEESI_AUTHED_SUFFIX = '-authed_json';
 const SHARE_URL_VERSION = 1;
 const SHARE_COMPACT_URL_VERSION = 2;
 const SHARE_COMPACT_SIGNATURE_LENGTH = 6;
+// First character of a compact payload in snapshot format 4.
+const SHARE_STREAM_MARKER = '4';
 const SHARE_LINK_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 const SHARE_EMPTY_SKILLS_TOKEN = 'none';
 const SHARE_SECTION_KEYS = {
@@ -928,15 +930,13 @@ function getShareSkillInfo(typeId) {
 	};
 }
 
-// Compact share payload: 'z' + deflated snapshot, or 'r' + raw snapshot when
-// fflate could not load. Both are base64url.
+// Compact share payload, base64url after a one-character marker:
+// - '4' + snapshot format 4 without its version byte (the marker says it).
+//   It is already range coded, so deflate would only make it longer.
+// - 'z' + deflated or 'r' + raw snapshot (formats 2 and 3, still read).
 function encodeCompactSharePayload(snapshot, skillInfo = null) {
 	const raw = ShareSnapshotCodec.encode(snapshot, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
-	if (typeof window !== 'undefined' && typeof window.fflate?.deflateSync === 'function') {
-		const deflated = window.fflate.deflateSync(raw, { level: 9 });
-		if (deflated.length < raw.length) return `z${bytesToBase64Url(deflated)}`;
-	}
-	return `r${bytesToBase64Url(raw)}`;
+	return `${SHARE_STREAM_MARKER}${bytesToBase64Url(raw.subarray(1))}`;
 }
 
 function getShareImplantSlots() {
@@ -946,7 +946,9 @@ function getShareImplantSlots() {
 function decodeCompactSharePayload(payload, skillInfo = null) {
 	const text = String(payload || '');
 	let bytes = base64UrlToBytes(text.slice(1));
-	if (text[0] === 'z') {
+	if (text[0] === SHARE_STREAM_MARKER) {
+		bytes = Uint8Array.from([4, ...bytes]);
+	} else if (text[0] === 'z') {
 		if (typeof window.fflate?.inflateSync !== 'function') {
 			throw new Error('The share decoder could not be loaded. Please reload the page.');
 		}
