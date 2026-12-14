@@ -653,7 +653,9 @@ console.log("decoded:", decoded);
  * - notes: UTF-8 byte length + bytes
  */
 const ShareSnapshotCodec = (() => {
-	const VERSION = 2;
+	// 3: range-coded skill levels and bit-packed queue timing.
+	// 2: the first compact format (shipped briefly); still decoded.
+	const VERSION = 3;
 	// Snapshot times are stored as seconds since 2026-01-01 UTC.
 	const TIME_BASE = 1767225600;
 	const FLAGS = { skills: 1, queue: 2, totalSP: 4, balance: 8, clones: 16, notes: 32, attributes: 64 };
@@ -1142,7 +1144,8 @@ const ShareSnapshotCodec = (() => {
 
 	function decode(bytes, skillIndex, skillInfo = null, implantSlots = null) {
 		const state = { bytes, pos: 0 };
-		if (readUint(state) !== VERSION) throw new Error('Unsupported share format');
+		const version = readUint(state);
+		if (version !== VERSION && version !== 2) throw new Error('Unsupported share format');
 		const characterId = readUint(state);
 		const flags = readUint(state);
 		const result = { characterId, snapshotUnix: readUint(state) + TIME_BASE };
@@ -1161,10 +1164,18 @@ const ShareSnapshotCodec = (() => {
 			const used = readUint(state);
 			if (used > skillIndex.length) throw new Error('Share needs a newer skill list');
 			const skills = [];
-			const codedLength = readUint(state);
-			if (state.pos + codedLength > bytes.length) throw new Error('Truncated share skills');
-			const levels = decodeLevels(bytes.subarray(state.pos, state.pos + codedLength), used);
-			state.pos += codedLength;
+			let levels;
+			if (version === 2) {
+				if (state.pos + used > bytes.length) throw new Error('Truncated share skills');
+				levels = Array.from(bytes.subarray(state.pos, state.pos + used));
+				state.pos += used;
+				if (levels.some((value) => value > 6)) throw new Error('Invalid skill level');
+			} else {
+				const codedLength = readUint(state);
+				if (state.pos + codedLength > bytes.length) throw new Error('Truncated share skills');
+				levels = decodeLevels(bytes.subarray(state.pos, state.pos + codedLength), used);
+				state.pos += codedLength;
+			}
 			levels.forEach((value, i) => {
 				if (value > 0) skills.push({ type_id: skillIndex[i], level: value - 1 });
 			});
@@ -1220,11 +1231,21 @@ const ShareSnapshotCodec = (() => {
 			}
 			const encodedStart = readUint(state);
 			const firstStart = encodedStart > 0 ? result.snapshotUnix - unzigzag(encodedStart - 1) : 0;
-			const timeBits = bitReader(state);
-			const flagsPerRow = queue.map(() => {
-				const hasEnd = timeBits.read(1) === 1;
-				return { hasEnd, exact: hasEnd && timeBits.read(1) === 1 };
-			});
+			// Version 2 stored one varint per row instead: 0 = no end, else
+			// zig-zag correction + 1.
+			let flagsPerRow;
+			if (version === 2) {
+				flagsPerRow = queue.map(() => {
+					const value = readUint(state);
+					return { hasEnd: value > 0, exact: false, correction: value > 0 ? unzigzag(value - 1) : 0 };
+				});
+			} else {
+				const timeBits = bitReader(state);
+				flagsPerRow = queue.map(() => {
+					const hasEnd = timeBits.read(1) === 1;
+					return { hasEnd, exact: hasEnd && timeBits.read(1) === 1 };
+				});
+			}
 			let boundary = firstStart;
 			queue.forEach((row, index) => {
 				// Each row starts where the previous one ended, like the live queue.
@@ -1232,14 +1253,15 @@ const ShareSnapshotCodec = (() => {
 				// Always present (0 = unknown, e.g. a paused queue), so a queue row
 				// can never be mistaken for a trained skill.
 				row.training_end = 0;
-				const { hasEnd, exact } = flagsPerRow[index];
+				const { hasEnd, exact, correction } = flagsPerRow[index];
 				if (!hasEnd) return;
 				let predicted = 0;
 				if (boundary > 0 && attributes) {
 					predicted = predictDuration(row.type_id, row.level, attributes, skillInfo);
 					if (predicted === null) throw new Error('Skill data needed to read this share is unavailable');
 				}
-				boundary += predicted + (exact ? 0 : unzigzag(readUint(state)));
+				if (version === 2) boundary += predicted + correction;
+				else boundary += predicted + (exact ? 0 : unzigzag(readUint(state)));
 				row.training_end = boundary;
 			});
 			result.queue = queue;

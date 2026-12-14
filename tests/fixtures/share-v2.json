@@ -1,0 +1,75 @@
+{
+ "bytes": "AqLc44oGf8CkmQ4UGRkaHoCb93ybhsfh+mYDBgQFAf6Dr18CgQQDAAAAAAAAAKGcAbCzCAAAAgGwHQL709my+B0CCMAB+AAAA1B2UAH+wdcvAm83",
+ "decoded": {
+  "characterId": 1633218082,
+  "snapshotUnix": 1797000000,
+  "attributes": [
+   20,
+   25,
+   25,
+   26,
+   30
+  ],
+  "totalSP": 262000000,
+  "balanceCents": 3537647026971,
+  "skills": [
+   {
+    "type_id": 2403,
+    "level": 5
+   },
+   {
+    "type_id": 2406,
+    "level": 3
+   },
+   {
+    "type_id": 2495,
+    "level": 4
+   },
+   {
+    "type_id": 99999999,
+    "level": 2
+   }
+  ],
+  "queue": [
+   {
+    "type_id": 2406,
+    "level": 4,
+    "training_start": 1796990000,
+    "training_end": 1797100000
+   },
+   {
+    "type_id": 2406,
+    "level": 5,
+    "training_start": 1797100000,
+    "training_end": 0
+   },
+   {
+    "type_id": 2495,
+    "level": 5,
+    "training_start": 1797100000,
+    "training_end": 0
+   }
+  ],
+  "clones": [
+   {
+    "name": "Jump Clone 1",
+    "locationId": 60003760,
+    "locationType": "station",
+    "implantTypeIds": [
+     2082,
+     3096
+    ]
+   },
+   {
+    "name": "PvP",
+    "locationId": 1028750993915,
+    "locationType": "structure",
+    "implantTypeIds": [
+     2082,
+     99999998
+    ]
+   }
+  ],
+  "notes": "o7"
+ }
+}

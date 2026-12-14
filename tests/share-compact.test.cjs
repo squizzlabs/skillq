@@ -258,3 +258,12 @@ test('old links still decode after skills are appended to the list', () => {
   const raw = ctx.ShareSnapshotCodec.encode({ characterId: 1, snapshotUnix: 1797000000, queue: queue([[full[1], 1]]) }, longer, null, null);
   assert.throws(() => ctx.ShareSnapshotCodec.decode(raw, full, null, null), /newer skill list/);
 });
+
+test('links made with the first compact format (version 2) still decode', () => {
+  const ctx = context();
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/share-v2.json'), 'utf8'));
+  const bytes = new Uint8Array(Buffer.from(fixture.bytes, 'base64'));
+  assert.equal(bytes[0], 2);
+  const decoded = plain(ctx.ShareSnapshotCodec.decode(bytes, ctx.SHARE_SKILL_INDEX, ctx.getShareSkillInfo, ctx.SHARE_IMPLANT_SLOTS));
+  assert.deepEqual(decoded, fixture.decoded);
+});
