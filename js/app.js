@@ -375,9 +375,18 @@ async function handleRoute() {
 	return true;
 }
 
+// Format 4 share links live on the home page: skillq.net#4<payload><signature>.
+// The home page never uses the part after '#' itself.
+function isHomeShareLink(pathname = window.location.pathname, hash = window.location.hash) {
+	return (pathname === '/' || pathname === '') && new RegExp(`^#${SHARE_STREAM_MARKER}[A-Za-z0-9_-]{8,}$`).test(String(hash || ''));
+}
+
 function parseRoute(pathname) {
 	const cleaned = pathname.replace(/\/+$/, '') || '/';
 	const parts = cleaned.split('/').filter(Boolean);
+	if (isHomeShareLink(cleaned)) {
+		return { name: 'share' };
+	}
 	if (cleaned === '/readme') {
 		return { name: 'readme' };
 	}
@@ -907,7 +916,7 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 	await ensureShareSkillDataLoaded();
 	const payload = encodeCompactSharePayload(snapshot, getShareSkillInfo);
 	const signature = await createCompactShareSignature(shareContext, payload);
-	return `${window.location.origin}/s#${payload}${signature}`;
+	return `${window.location.origin}#${payload}${signature}`;
 }
 
 // Character attributes (charisma, intelligence, memory, perception, willpower)
@@ -1803,8 +1812,9 @@ function parseSharedCharacterRoute() {
 	const pathname = window.location.pathname.replace(/\/+$/, '') || '/share';
 	const parts = pathname.split('/').filter(Boolean);
 
-	// Compact format: /s#<payload><signature>
-	if (parts[0] === 's' && parts.length === 1) {
+	// Compact format: skillq.net#<payload><signature> (format 4), or
+	// /s#<payload><signature> (formats 2 and 3, and format 4 at first)
+	if (isHomeShareLink() || (parts[0] === 's' && parts.length === 1)) {
 		const joined = window.location.hash.slice(1);
 		return {
 			version: SHARE_COMPACT_URL_VERSION,

@@ -387,3 +387,12 @@ test('format 4 never cuts text silently', () => {
   assert.equal(decoded.clones[0].locationLabel, '🚀'.repeat(200));
   assert.equal(decoded.notes, 'ü'.repeat(10000));
 });
+
+test('format 4 links open from the home page; other home page hashes do not', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(`${slice('const SHARE_STREAM_MARKER', 'const SHARE_LINK_MAX_AGE_SECONDS')}\n${slice('function isHomeShareLink(', 'function parseRoute(')}\nthis.isHomeShareLink = isHomeShareLink;`, ctx);
+  assert.equal(ctx.isHomeShareLink('/', '#47iFzNp2aoAWMD-5ikIGQVz4UQs'), true);
+  for (const [path, hash] of [['/', ''], ['/', '#abc'], ['/', '#4short'], ['/', '#rAAAAAAAAAAAA'], ['/s', '#47iFzNp2aoAWMD-5ik'], ['/', '#47iFzNp2ao AWMD']]) {
+    assert.equal(ctx.isHomeShareLink(path, hash), false, `${path}${hash}`);
+  }
+});
