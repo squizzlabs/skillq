@@ -631,8 +631,8 @@ console.log("decoded:", decoded);
  * - snapshot unix time
  * - [attributes: 5 bytes, charisma, intelligence, memory, perception, willpower]
  * - [total SP] [wallet balance in cents]
- * - skills: N, then N bytes, one per SHARE_SKILL_INDEX
- *   entry (0 = not injected, 1-6 = level 0-5); then the count of extra skills
+ * - skills: N, then the byte length and bytes of N range-coded values, one per
+ *   SHARE_SKILL_INDEX entry (0 = not injected, 1-6 = level 0-5); then the count of extra skills
  *   not in the index, each as zig-zag type ID delta + level
  * - queue: length of SHARE_SKILL_INDEX when the share was made (row positions
  *   depend on it, so a longer list in a newer viewer must not change them);
@@ -640,9 +640,9 @@ console.log("decoded:", decoded);
  *   (row index, level); then per row its position among the listed skills still
  *   below V (1 byte, or 2 if there are 255+ such skills), where position ==
  *   that count escapes to raw type ID + level; first row's training start
- *   relative to the snapshot (0 = none); per row the training duration as a
- *   zig-zag correction to the duration predicted from the skill's rank and the
- *   stored attributes, + 1 (0 = no end).
+ *   relative to the snapshot (0 = none); per row "has an end" and "exactly as
+ *   predicted from the skill's rank and the stored attributes" bits, then a
+ *   zig-zag correction for each row that was not exact.
  * - jump clones: location count, each as kind (0 text label, 1 station ID
  *   minus 60,000,000, 2 structure ID) + value; clone count; then a bit stream with, per clone:
  *   location index, "custom name" bit, "extra implants" bit, and for each of
@@ -747,6 +747,121 @@ const ShareSnapshotCodec = (() => {
 				return value;
 			}
 		};
+	}
+
+	/**
+	 * Adaptive binary range coder (the one LZMA uses). Skill levels are very
+	 * predictable from the previous skill's level (mostly V after V), which
+	 * this captures far better than deflate: ~40 bytes instead of ~75.
+	 */
+	const RC_TOP = 0x1000000;
+	const RC_MOVE_BITS = 3;
+	function rangeEncoder() {
+		const out = [];
+		let low = 0;
+		let range = 0xFFFFFFFF;
+		let cache = 0;
+		let cacheSize = 1;
+		function shiftLow() {
+			if (low < 0xFF000000 || low >= 0x100000000) {
+				const carry = low >= 0x100000000 ? 1 : 0;
+				let temp = cache;
+				do {
+					out.push((temp + carry) & 0xff);
+					temp = 0xff;
+				} while (--cacheSize !== 0);
+				cache = Math.floor(low / RC_TOP) & 0xff;
+			}
+			cacheSize += 1;
+			low = (low % RC_TOP) * 256;
+		}
+		return {
+			encodeBit(probs, i, bit) {
+				const bound = (range >>> 11) * probs[i];
+				if (bit === 0) {
+					range = bound;
+					probs[i] += (2048 - probs[i]) >> RC_MOVE_BITS;
+				} else {
+					low += bound;
+					range -= bound;
+					probs[i] -= probs[i] >> RC_MOVE_BITS;
+				}
+				while (range < RC_TOP) {
+					range = (range * 256) >>> 0;
+					shiftLow();
+				}
+			},
+			finish() {
+				for (let i = 0; i < 5; i += 1) shiftLow();
+				// The first byte is always 0 and trailing zeros are implied.
+				const bytes = out.slice(1);
+				while (bytes.length > 0 && bytes[bytes.length - 1] === 0) bytes.pop();
+				return bytes;
+			}
+		};
+	}
+
+	function rangeDecoder(bytes) {
+		let pos = 0;
+		const next = () => (pos < bytes.length ? bytes[pos++] : 0);
+		let range = 0xFFFFFFFF;
+		let code = 0;
+		for (let i = 0; i < 4; i += 1) code = (code * 256 + next()) >>> 0;
+		return {
+			decodeBit(probs, i) {
+				const bound = (range >>> 11) * probs[i];
+				let bit;
+				if (code < bound) {
+					range = bound;
+					probs[i] += (2048 - probs[i]) >> RC_MOVE_BITS;
+					bit = 0;
+				} else {
+					code -= bound;
+					range -= bound;
+					probs[i] -= probs[i] >> RC_MOVE_BITS;
+					bit = 1;
+				}
+				while (range < RC_TOP) {
+					range = (range * 256) >>> 0;
+					code = (code * 256 + next()) >>> 0;
+				}
+				return bit;
+			}
+		};
+	}
+
+	// Skill level values 0-6 as a 3-bit tree, in the context of the previous one.
+	const levelModel = () => new Array(8 * 8).fill(1024);
+	function encodeLevels(levels) {
+		const rc = rangeEncoder();
+		const probs = levelModel();
+		let previous = 6;
+		for (const value of levels) {
+			let node = 1;
+			for (let b = 2; b >= 0; b -= 1) {
+				const bit = (value >> b) & 1;
+				rc.encodeBit(probs, previous * 8 + node, bit);
+				node = node * 2 + bit;
+			}
+			previous = value;
+		}
+		return rc.finish();
+	}
+
+	function decodeLevels(bytes, count) {
+		const rc = rangeDecoder(bytes);
+		const probs = levelModel();
+		const levels = [];
+		let previous = 6;
+		for (let i = 0; i < count; i += 1) {
+			let node = 1;
+			for (let b = 0; b < 3; b += 1) node = node * 2 + rc.decodeBit(probs, previous * 8 + node);
+			const value = node - 8;
+			if (value > 6) throw new Error('Invalid skill level');
+			levels.push(value);
+			previous = value;
+		}
+		return levels;
 	}
 
 	const bitsFor = (n) => (n <= 1 ? 0 : Math.ceil(Math.log2(n)));
@@ -878,9 +993,9 @@ const ShareSnapshotCodec = (() => {
 			let used = levels.length;
 			while (used > 0 && levels[used - 1] === 0) used -= 1;
 			writeUint(out, used);
-			// One byte per skill: wasteful raw, but byte-aligned runs compress far
-			// better than packed bits once the whole stream is deflated.
-			for (let i = 0; i < used; i += 1) out.push(levels[i]);
+			const coded = encodeLevels(levels.slice(0, used));
+			writeUint(out, coded.length);
+			for (const b of coded) out.push(b);
 			known = levels.map((value) => value - 1);
 			const extraRows = [...extras.entries()].sort((a, b) => a[0] - b[0]);
 			writeUint(out, extraRows.length);
@@ -929,19 +1044,25 @@ const ShareSnapshotCodec = (() => {
 			const firstStart = rows.length ? Math.max(0, Number(rows[0].training_start) || 0) : 0;
 			// Stored relative to the snapshot time (0 = no start).
 			writeUint(out, firstStart > 0 ? zigzag(Number(snapshot.snapshotUnix) - firstStart) + 1 : 0);
+			// Per row two flag bits ("has an end", "exactly as predicted"), then
+			// the corrections for rows that were not exact.
 			let boundary = firstStart;
+			const timeBits = bitWriter();
+			const corrections = [];
 			for (const row of rows) {
 				const end = Math.max(0, Number(row.training_end) || 0);
-				if (end > 0) {
-					const predicted = boundary > 0 && attributes
-						? predictDuration(Number(row.type_id), Number(row.level) || 0, attributes, skillInfo) || 0
-						: 0;
-					writeUint(out, zigzag(end - boundary - predicted) + 1);
-					boundary = end;
-				} else {
-					writeUint(out, 0);
-				}
+				timeBits.write(end > 0 ? 1 : 0, 1);
+				if (end === 0) continue;
+				const predicted = boundary > 0 && attributes
+					? predictDuration(Number(row.type_id), Number(row.level) || 0, attributes, skillInfo) || 0
+					: 0;
+				const correction = end - boundary - predicted;
+				timeBits.write(correction === 0 ? 1 : 0, 1);
+				if (correction !== 0) corrections.push(zigzag(correction));
+				boundary = end;
 			}
+			for (const b of timeBits.finish()) out.push(b);
+			for (const value of corrections) writeUint(out, value);
 		}
 
 		if (flags & FLAGS.clones) {
@@ -1040,13 +1161,14 @@ const ShareSnapshotCodec = (() => {
 			const used = readUint(state);
 			if (used > skillIndex.length) throw new Error('Share needs a newer skill list');
 			const skills = [];
-			if (state.pos + used > bytes.length) throw new Error('Truncated share skills');
-			for (let i = 0; i < used; i += 1) {
-				const value = bytes[state.pos++];
-				if (value > 6) throw new Error('Invalid skill level');
+			const codedLength = readUint(state);
+			if (state.pos + codedLength > bytes.length) throw new Error('Truncated share skills');
+			const levels = decodeLevels(bytes.subarray(state.pos, state.pos + codedLength), used);
+			state.pos += codedLength;
+			levels.forEach((value, i) => {
 				if (value > 0) skills.push({ type_id: skillIndex[i], level: value - 1 });
-			}
-			known = known.map((_, i) => (i < used ? bytes[state.pos - used + i] - 1 : -1));
+			});
+			known = known.map((_, i) => (i < used ? levels[i] - 1 : -1));
 			const extraCount = readUint(state);
 			let prev = 0;
 			for (let i = 0; i < extraCount; i += 1) {
@@ -1098,6 +1220,11 @@ const ShareSnapshotCodec = (() => {
 			}
 			const encodedStart = readUint(state);
 			const firstStart = encodedStart > 0 ? result.snapshotUnix - unzigzag(encodedStart - 1) : 0;
+			const timeBits = bitReader(state);
+			const flagsPerRow = queue.map(() => {
+				const hasEnd = timeBits.read(1) === 1;
+				return { hasEnd, exact: hasEnd && timeBits.read(1) === 1 };
+			});
 			let boundary = firstStart;
 			queue.forEach((row, index) => {
 				// Each row starts where the previous one ended, like the live queue.
@@ -1105,16 +1232,15 @@ const ShareSnapshotCodec = (() => {
 				// Always present (0 = unknown, e.g. a paused queue), so a queue row
 				// can never be mistaken for a trained skill.
 				row.training_end = 0;
-				const encodedEnd = readUint(state);
-				if (encodedEnd > 0) {
-					let predicted = 0;
-					if (boundary > 0 && attributes) {
-						predicted = predictDuration(row.type_id, row.level, attributes, skillInfo);
-						if (predicted === null) throw new Error('Skill data needed to read this share is unavailable');
-					}
-					boundary += predicted + unzigzag(encodedEnd - 1);
-					row.training_end = boundary;
+				const { hasEnd, exact } = flagsPerRow[index];
+				if (!hasEnd) return;
+				let predicted = 0;
+				if (boundary > 0 && attributes) {
+					predicted = predictDuration(row.type_id, row.level, attributes, skillInfo);
+					if (predicted === null) throw new Error('Skill data needed to read this share is unavailable');
 				}
+				boundary += predicted + (exact ? 0 : unzigzag(readUint(state)));
+				row.training_end = boundary;
 			});
 			result.queue = queue;
 		}
