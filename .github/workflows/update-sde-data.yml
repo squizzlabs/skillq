@@ -23,6 +23,10 @@ jobs:
           fetch-depth: 0
           ref: main
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Ensure required commands are available
         run: |
           set -euo pipefail
@@ -54,9 +58,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add data/groups.json data/types.json data/items.json data/masteries.json data/type-shards
+          git add data/groups.json data/types.json data/items.json data/masteries.json data/type-shards js/share-skill-index.js
 
-          # Only advance the manifest when one of the generated catalogs changed.
+          # Commit catalog and share-index updates together.
           if git diff --cached --quiet; then
             echo "No changes in SDE data files"
             exit 0
