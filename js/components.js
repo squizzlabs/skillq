@@ -584,6 +584,15 @@ function renderCharMenu({ charName, activeTab = 'overview' } = {}) {
  *   training/queue: level currently being trained/queued (0 if none)
  * totalSP, unallocatedSP: numbers
  */
+// Keep group toggles in sync with bulk visibility controls.
+function _setSkillGroupRows(section, isVisible) {
+	for (const group of section.querySelectorAll('.sq-skill-group')) {
+		const rows = Array.from(group.querySelectorAll('.sq-skill-row'));
+		for (const row of rows) row.hidden = !isVisible(row);
+		group.querySelector('.sq-skill-group__header').setAttribute('aria-expanded', String(rows.some(row => !row.hidden)));
+	}
+}
+
 function renderCharSkills({ queue = [], skills = [], totalSP = 0, unallocatedSP = 0 } = {}) {
 	const el = _el('div', 'sq-skills');
 	const now = Date.now();
@@ -619,12 +628,21 @@ function renderCharSkills({ queue = [], skills = [], totalSP = 0, unallocatedSP 
 			btn.addEventListener('click', fn);
 			controls.appendChild(btn);
 		};
-		addCtrl('Expand All',  () => section.querySelectorAll('.sq-skill-row').forEach(r => r.hidden = false));
-		addCtrl('Collapse All',() => section.querySelectorAll('.sq-skill-row').forEach(r => r.hidden = true));
-		addCtrl("Exclude V's", () => {
-			section.querySelectorAll('.sq-skill-row').forEach(r => r.hidden = false);
-			section.querySelectorAll('.sq-skill-row--v').forEach(r => r.hidden = true);
+		let excludeLevelV = false;
+		const updateLevelVLabel = () => { levelVButton.textContent = excludeLevelV ? "Show V's" : "Exclude V's"; };
+		addCtrl('Expand All', () => {
+			excludeLevelV = false;
+			updateLevelVLabel();
+			_setSkillGroupRows(section, () => true);
 		});
+		addCtrl('Collapse All',() => _setSkillGroupRows(section, () => false));
+		const levelVButton = _el('button', 'sq-btn sq-btn--info sq-btn--sm sq-skill-level-toggle', "Exclude V's");
+		levelVButton.addEventListener('click', () => {
+			excludeLevelV = !excludeLevelV;
+			updateLevelVLabel();
+			_setSkillGroupRows(section, row => !excludeLevelV || !row.classList.contains('sq-skill-row--v'));
+		});
+		controls.appendChild(levelVButton);
 
 		section.appendChild(controls);
 
@@ -640,9 +658,10 @@ function renderCharSkills({ queue = [], skills = [], totalSP = 0, unallocatedSP 
 
 		for (const [gid, group] of grouped) {
 			const groupEl = _el('div', 'sq-skill-group');
+			const expanded = group.skills.some(skill => Number(skill.training || 0) > Number(skill.level || 0) || Number(skill.queue || 0) > Number(skill.level || 0));
 
 			const header = _el('button', 'sq-skill-group__header');
-			header.setAttribute('aria-expanded', 'false');
+			header.setAttribute('aria-expanded', String(expanded));
 			header.appendChild(_el('span', null, group.name));
 			header.appendChild(_el('em', null, `${numberFormat(group.sp, 0)} SP / ${group.count} Skills`));
 			header.addEventListener('click', () => {
@@ -659,7 +678,7 @@ function renderCharSkills({ queue = [], skills = [], totalSP = 0, unallocatedSP 
 			for (const skill of group.skills) {
 				const tr = document.createElement('tr');
 				tr.className = 'sq-skill-row' + (skill.level === 5 ? ' sq-skill-row--v' : '');
-				tr.hidden = true;
+				tr.hidden = !expanded;
 
 				const nameTd = document.createElement('td');
 				const link = _a(`/item/${skill.typeID}/`, `${skill.typeName} ${toRomanNumeral(skill.level)}`);
@@ -1120,8 +1139,8 @@ function renderSharedCharSkills({ queue = [], skills = [], totalSP = 0, hasShare
 		btn.addEventListener('click', fn);
 		controls.appendChild(btn);
 	};
-	addCtrl('Expand All', () => section.querySelectorAll('.sq-skill-row').forEach((row) => { row.hidden = false; }));
-	addCtrl('Collapse All', () => section.querySelectorAll('.sq-skill-row').forEach((row) => { row.hidden = true; }));
+	addCtrl('Expand All', () => _setSkillGroupRows(section, () => true));
+	addCtrl('Collapse All', () => _setSkillGroupRows(section, () => false));
 	section.appendChild(controls);
 
 	const grouped = new Map();
@@ -1134,8 +1153,9 @@ function renderSharedCharSkills({ queue = [], skills = [], totalSP = 0, hasShare
 
 	for (const [, group] of grouped) {
 		const groupEl = _el('div', 'sq-skill-group');
+		const expanded = group.skills.some(skill => queuedTypeIds.has(skill.typeID));
 		const header = _el('button', 'sq-skill-group__header');
-		header.setAttribute('aria-expanded', 'false');
+		header.setAttribute('aria-expanded', String(expanded));
 		header.appendChild(_el('span', null, group.name));
 		header.appendChild(_el('em', null, `${group.count} Skills`));
 		header.addEventListener('click', () => {
@@ -1152,7 +1172,7 @@ function renderSharedCharSkills({ queue = [], skills = [], totalSP = 0, hasShare
 		for (const skill of group.skills) {
 			const tr = document.createElement('tr');
 			tr.className = 'sq-skill-row' + (skill.level === 5 ? ' sq-skill-row--v' : '');
-			tr.hidden = true;
+			tr.hidden = !expanded;
 
 			const isActive = activeTypeIds.has(skill.typeID);
 			const isQueued = queuedTypeIds.has(skill.typeID);
