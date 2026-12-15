@@ -50,6 +50,8 @@ const SIMPLEESI_AUTHED_SUFFIX = '-authed_json';
 const SHARE_URL_VERSION = 1;
 const SHARE_COMPACT_URL_VERSION = 2;
 const SHARE_COMPACT_SIGNATURE_LENGTH = 6;
+// First character of a compact payload in snapshot format 4.
+const SHARE_STREAM_MARKER = '4';
 const SHARE_LINK_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 const SHARE_EMPTY_SKILLS_TOKEN = 'none';
 const SHARE_SECTION_KEYS = {
@@ -60,8 +62,8 @@ const SHARE_SECTION_KEYS = {
 	jumpClones: 'jumpClones',
 	notes: 'notes'
 };
-let githubhash = "7a34e4a";
-const staticCacheHash = window.location.hostname === 'localhost' ? Date.now() : '7a34e4a';
+let githubhash = "6a9c220";
+const staticCacheHash = window.location.hostname === 'localhost' ? Date.now() : '6a9c220';
 let layoutMode = 'restricted';
 let themeMode = 'dark';
 
@@ -373,9 +375,18 @@ async function handleRoute() {
 	return true;
 }
 
+// Format 4 share links live on the home page: skillq.net#4<payload><signature>.
+// The home page never uses the part after '#' itself.
+function isHomeShareLink(pathname = window.location.pathname, hash = window.location.hash) {
+	return (pathname === '/' || pathname === '') && new RegExp(`^#${SHARE_STREAM_MARKER}[A-Za-z0-9_-]{8,}$`).test(String(hash || ''));
+}
+
 function parseRoute(pathname) {
 	const cleaned = pathname.replace(/\/+$/, '') || '/';
 	const parts = cleaned.split('/').filter(Boolean);
+	if (isHomeShareLink(cleaned)) {
+		return { name: 'share' };
+	}
 	if (cleaned === '/readme') {
 		return { name: 'readme' };
 	}
@@ -660,7 +671,16 @@ function showShareSectionChecklistDialog(checklistState, defaults = getDefaultSh
 		createBtn.className = 'sq-btn sq-btn--primary';
 		createBtn.textContent = 'Create Share Link';
 
+		// Copies the link as Markdown, so forums (Discourse) and Discord show
+		// just the character's name instead of the full link.
+		const forumBtn = document.createElement('button');
+		forumBtn.type = 'button';
+		forumBtn.className = 'sq-btn sq-btn--info';
+		forumBtn.textContent = 'Copy for Forums';
+		forumBtn.title = 'Copies the link so the EVE forums and Discord show it as the character name';
+
 		actions.appendChild(cancelBtn);
+		actions.appendChild(forumBtn);
 		actions.appendChild(createBtn);
 		dialog.appendChild(actions);
 
@@ -685,6 +705,7 @@ function showShareSectionChecklistDialog(checklistState, defaults = getDefaultSh
 		const hasAnySelectedSection = () => Array.from(checkboxByKey.values()).some((input) => input.checked);
 		const syncCreateButtonState = () => {
 			createBtn.disabled = !hasAnySelectedSection();
+			forumBtn.disabled = createBtn.disabled;
 			if (createBtn.disabled) {
 				createBtn.title = 'Select at least one section to create a share link.';
 				createHint.classList.add('sq-share-dialog__hint--visible');
@@ -712,7 +733,11 @@ function showShareSectionChecklistDialog(checklistState, defaults = getDefaultSh
 		});
 		createBtn.addEventListener('click', () => {
 			if (createBtn.disabled) return;
-			cleanup(collectSelectedSections());
+			cleanup({ sections: collectSelectedSections(), forForums: false });
+		});
+		forumBtn.addEventListener('click', () => {
+			if (forumBtn.disabled) return;
+			cleanup({ sections: collectSelectedSections(), forForums: true });
 		});
 
 		document.addEventListener('keydown', onKeyDown);
@@ -760,20 +785,22 @@ function renderCharacterShareControls({ character, skills = [], queue = [], tota
 			clones: trainCached?.clones || [],
 			note: noteRecord.text
 		});
-		const selectedSections = await showShareSectionChecklistDialog(checklistState, getDefaultShareSections());
-		if (!selectedSections) return;
+		const choice = await showShareSectionChecklistDialog(checklistState, getDefaultShareSections());
+		if (!choice) return;
+		const selectedSections = choice.sections;
 
 		button.disabled = true;
 		const previousTitle = button.title;
 		button.title = 'Building share link...';
 		try {
 			const url = await buildCharacterShareUrl(character, shareSkills, shareQueue, shareTotalSP, selectedSections);
+			const text = choice.forForums ? formatShareLinkForForums(character?.name, url) : url;
 			if (navigator.clipboard?.writeText) {
-				await navigator.clipboard.writeText(url);
+				await navigator.clipboard.writeText(text);
 				button.title = 'Share link copied';
-				showToast('Share link copied to clipboard.', button);
+				showToast(choice.forForums ? 'Forum link copied. Paste it into the EVE forums or Discord.' : 'Share link copied to clipboard.', button);
 			} else {
-				window.prompt('Copy share URL', url);
+				window.prompt('Copy share URL', text);
 				button.title = 'Share link ready to copy';
 				showToast('Share link ready to copy.', button);
 			}
@@ -798,6 +825,13 @@ function renderCharacterShareControls({ character, skills = [], queue = [], tota
 	});
 
 	return button;
+}
+
+// Markdown link: the EVE forums (Discourse) and Discord show only the text.
+function formatShareLinkForForums(characterName, url) {
+	const name = String(characterName || '').trim() || 'Character';
+	const label = `${name} – SkillQ`.replace(/[\\[\]]/g, (ch) => `\\${ch}`);
+	return `[${label}](${url})`;
 }
 
 let toastHideTimer = null;
@@ -905,7 +939,7 @@ async function buildCharacterShareUrl(character, skills, queue = [], totalSP = 0
 	await ensureShareSkillDataLoaded();
 	const payload = encodeCompactSharePayload(snapshot, getShareSkillInfo);
 	const signature = await createCompactShareSignature(shareContext, payload);
-	return `${window.location.origin}/s#${payload}${signature}`;
+	return `${window.location.origin}#${payload}${signature}`;
 }
 
 // Character attributes (charisma, intelligence, memory, perception, willpower)
@@ -928,15 +962,13 @@ function getShareSkillInfo(typeId) {
 	};
 }
 
-// Compact share payload: 'z' + deflated snapshot, or 'r' + raw snapshot when
-// fflate could not load. Both are base64url.
+// Compact share payload, base64url after a one-character marker:
+// - '4' + snapshot format 4 without its version byte (the marker says it).
+//   It is already range coded, so deflate would only make it longer.
+// - 'z' + deflated or 'r' + raw snapshot (formats 2 and 3, still read).
 function encodeCompactSharePayload(snapshot, skillInfo = null) {
 	const raw = ShareSnapshotCodec.encode(snapshot, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
-	if (typeof window !== 'undefined' && typeof window.fflate?.deflateSync === 'function') {
-		const deflated = window.fflate.deflateSync(raw, { level: 9 });
-		if (deflated.length < raw.length) return `z${bytesToBase64Url(deflated)}`;
-	}
-	return `r${bytesToBase64Url(raw)}`;
+	return `${SHARE_STREAM_MARKER}${bytesToBase64Url(raw.subarray(1))}`;
 }
 
 function getShareImplantSlots() {
@@ -946,7 +978,9 @@ function getShareImplantSlots() {
 function decodeCompactSharePayload(payload, skillInfo = null) {
 	const text = String(payload || '');
 	let bytes = base64UrlToBytes(text.slice(1));
-	if (text[0] === 'z') {
+	if (text[0] === SHARE_STREAM_MARKER) {
+		bytes = Uint8Array.from([4, ...bytes]);
+	} else if (text[0] === 'z') {
 		if (typeof window.fflate?.inflateSync !== 'function') {
 			throw new Error('The share decoder could not be loaded. Please reload the page.');
 		}
@@ -957,6 +991,9 @@ function decodeCompactSharePayload(payload, skillInfo = null) {
 	try {
 		return ShareSnapshotCodec.decode(bytes, SHARE_SKILL_INDEX, skillInfo, getShareImplantSlots());
 	} catch (err) {
+		if (/skill data changed/i.test(err?.message || '')) {
+			throw new Error('This link was made with older skill data, so its queue times cannot be shown exactly. Ask the owner for a new link.');
+		}
 		if (/skill data/i.test(err?.message || '')) {
 			throw new Error('Skill data for this share could not be loaded. Please reload the page.');
 		}
@@ -1798,8 +1835,9 @@ function parseSharedCharacterRoute() {
 	const pathname = window.location.pathname.replace(/\/+$/, '') || '/share';
 	const parts = pathname.split('/').filter(Boolean);
 
-	// Compact format: /s#<payload><signature>
-	if (parts[0] === 's' && parts.length === 1) {
+	// Compact format: skillq.net#<payload><signature> (format 4), or
+	// /s#<payload><signature> (formats 2 and 3, and format 4 at first)
+	if (isHomeShareLink() || (parts[0] === 's' && parts.length === 1)) {
 		const joined = window.location.hash.slice(1);
 		return {
 			version: SHARE_COMPACT_URL_VERSION,

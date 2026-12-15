@@ -619,41 +619,44 @@ console.log("decoded:", decoded);
 /**
  * ShareSnapshotCodec
  *
- * Binary layout for compact (v2) share links. Everything in a share (skills,
- * queue, totals, jump clones and notes) is packed into one byte stream so it
- * can be compressed once, instead of each section being base64'd separately.
+ * Binary layout for compact share links. Everything in a share (skills, queue,
+ * totals, jump clones and notes) is packed into one byte stream.
  *
- * Layout (all integers are LEB128 varuints unless noted):
- * - format version (= 2)
- * - character ID
- * - flags: 1 skills, 2 queue, 4 total SP, 8 wallet, 16 jump clones, 32 notes,
- *   64 attributes
- * - snapshot unix time
- * - [attributes: 5 bytes, charisma, intelligence, memory, perception, willpower]
- * - [total SP] [wallet balance in cents]
- * - skills: N, then N bytes, one per SHARE_SKILL_INDEX
- *   entry (0 = not injected, 1-6 = level 0-5); then the count of extra skills
- *   not in the index, each as zig-zag type ID delta + level
- * - queue: length of SHARE_SKILL_INDEX when the share was made (row positions
- *   depend on it, so a longer list in a newer viewer must not change them);
- *   row count; rows whose level is not one above the skill's current level, as
- *   (row index, level); then per row its position among the listed skills still
- *   below V (1 byte, or 2 if there are 255+ such skills), where position ==
- *   that count escapes to raw type ID + level; first row's training start
- *   relative to the snapshot (0 = none); per row the training duration as a
- *   zig-zag correction to the duration predicted from the skill's rank and the
- *   stored attributes, + 1 (0 = no end).
- * - jump clones: location count, each as kind (0 text label, 1 station ID
- *   minus 60,000,000, 2 structure ID) + value; clone count; then a bit stream with, per clone:
- *   location index, "custom name" bit, "extra implants" bit, and for each of
- *   the 10 implant slots a "filled" bit, then either a "same implant as the
- *   last clone with this slot filled" bit or the implant's position in
- *   SHARE_IMPLANT_SLOTS (fixed bits per slot). Then custom names, then extra
- *   implants (ones not in the slot lists) as count + raw type IDs.
- * - notes: UTF-8 byte length + bytes
+ * Format 4 (written now): a version byte, then one range-coded stream (see
+ * streamEncoder) holding, in order:
+ * - character ID (32 bits), section flags (7 bits: 1 skills, 2 queue,
+ *   4 total SP, 8 wallet, 16 jump clones, 32 notes, 64 attributes), snapshot
+ *   time as seconds since 2026-01-01
+ * - [attributes: charisma, intelligence, memory, perception, willpower]
+ *   [total SP] [wallet balance in cents]
+ * - skills: N, then one level per SHARE_SKILL_INDEX entry (0 = not injected,
+ *   1-6 = level 0-5) in the context of the previous one; then extra skills not
+ *   in the index as type ID steps + level
+ * - queue: how much longer the skill list was than N when the share was made
+ *   (row positions depend on it); row count; per row a "same skill as the row
+ *   before" bit, or its position among the listed skills still below V
+ *   (position == count escapes to raw type ID + level), and an "one level
+ *   above the current one" bit; first row's start relative to the snapshot;
+ *   per row "has an end" and "exactly as predicted from the skill's rank and
+ *   the stored attributes" bits, plus a correction when not exact
+ * - jump clones: implant list version (see SHARE_IMPLANT_SLOTS.versions);
+ *   sorted locations (text label, station ID step or structure ID step);
+ *   clone count; per clone its location ("moved from the last clone" bit),
+ *   custom name, then per slot a "filled" bit and either a place among the
+ *   implants earlier clones had in that slot or the implant's rank among the
+ *   rest by closeness in type ID to the previous slot's implant; then
+ *   implants missing from the slot lists as raw type IDs
+ * - notes
+ *
+ * Formats 2 and 3 (still decoded) were byte oriented: LEB128 varints, skill
+ * levels as raw bytes (2) or range coded (3), queue rows as fixed-width
+ * positions and implants as fixed-width positions in SHARE_IMPLANT_SLOTS.
  */
 const ShareSnapshotCodec = (() => {
-	const VERSION = 2;
+	// 4: one range-coded stream with adaptive models.
+	// 3: range-coded skill levels and bit-packed queue timing; still decoded.
+	// 2: the first compact format (shipped briefly); still decoded.
+	const VERSION = 4;
 	// Snapshot times are stored as seconds since 2026-01-01 UTC.
 	const TIME_BASE = 1767225600;
 	const FLAGS = { skills: 1, queue: 2, totalSP: 4, balance: 8, clones: 16, notes: 32, attributes: 64 };
@@ -693,39 +696,11 @@ const ShareSnapshotCodec = (() => {
 		return candidates;
 	}
 
-	function writeFixed(out, value, width) {
-		out.push(value & 0xff);
-		if (width === 2) out.push((value >> 8) & 0xff);
-	}
-
 	function readFixed(state, width) {
 		if (state.pos + width > state.bytes.length) throw new Error('Truncated share queue');
 		let value = state.bytes[state.pos++];
 		if (width === 2) value |= state.bytes[state.pos++] << 8;
 		return value;
-	}
-
-	function bitWriter() {
-		const bytes = [];
-		let acc = 0;
-		let count = 0;
-		return {
-			write(value, width) {
-				for (let i = 0; i < width; i += 1) {
-					acc |= ((value >> i) & 1) << count;
-					count += 1;
-					if (count === 8) {
-						bytes.push(acc);
-						acc = 0;
-						count = 0;
-					}
-				}
-			},
-			finish() {
-				if (count > 0) bytes.push(acc);
-				return bytes;
-			}
-		};
 	}
 
 	function bitReader(state) {
@@ -749,21 +724,126 @@ const ShareSnapshotCodec = (() => {
 		};
 	}
 
+	/**
+	 * Range coder (the carry-handling one LZMA uses). The encoder codes symbols
+	 * by frequency for format 4; the decoder also reads format 3's adaptive
+	 * binary skill levels. Skill levels are very predictable from the previous
+	 * skill's level (mostly V after V), which this captures far better than
+	 * deflate: ~40 bytes instead of ~75.
+	 */
+	const RC_TOP = 0x1000000;
+	const RC_MOVE_BITS = 3;
+	function rangeEncoder() {
+		const out = [];
+		let low = 0;
+		let range = 0xFFFFFFFF;
+		let cache = 0;
+		let cacheSize = 1;
+		function shiftLow() {
+			if (low < 0xFF000000 || low >= 0x100000000) {
+				const carry = low >= 0x100000000 ? 1 : 0;
+				let temp = cache;
+				do {
+					out.push((temp + carry) & 0xff);
+					temp = 0xff;
+				} while (--cacheSize !== 0);
+				cache = Math.floor(low / RC_TOP) & 0xff;
+			}
+			cacheSize += 1;
+			low = (low % RC_TOP) * 256;
+		}
+		return {
+			encodeFreq(start, size, total) {
+				const step = Math.floor(range / total);
+				low += step * start;
+				range = step * size;
+				while (range < RC_TOP) {
+					range = (range * 256) >>> 0;
+					shiftLow();
+				}
+			},
+			finish() {
+				// Any value in [low, low + range) decodes the same; pick the one
+				// with the most trailing zero bits, since trailing zero bytes are implied.
+				for (let k = 32; k > 0; k -= 1) {
+					const value = Math.ceil(low / 2 ** k) * 2 ** k;
+					if (value < low + range) {
+						low = value;
+						break;
+					}
+				}
+				for (let i = 0; i < 5; i += 1) shiftLow();
+				// The first byte is always 0 and trailing zeros are implied.
+				const bytes = out.slice(1);
+				while (bytes.length > 0 && bytes[bytes.length - 1] === 0) bytes.pop();
+				return bytes;
+			}
+		};
+	}
+
+	function rangeDecoder(bytes) {
+		let pos = 0;
+		const next = () => (pos < bytes.length ? bytes[pos++] : 0);
+		let range = 0xFFFFFFFF;
+		let code = 0;
+		for (let i = 0; i < 4; i += 1) code = (code * 256 + next()) >>> 0;
+		return {
+			getFreq(total) {
+				const value = Math.floor(code / Math.floor(range / total));
+				if (value >= total) throw new Error('Invalid share data');
+				return value;
+			},
+			decodeFreq(start, size, total) {
+				const step = Math.floor(range / total);
+				code -= step * start;
+				range = step * size;
+				while (range < RC_TOP) {
+					range = (range * 256) >>> 0;
+					code = (code * 256 + next()) >>> 0;
+				}
+			},
+			decodeBit(probs, i) {
+				const bound = (range >>> 11) * probs[i];
+				let bit;
+				if (code < bound) {
+					range = bound;
+					probs[i] += (2048 - probs[i]) >> RC_MOVE_BITS;
+					bit = 0;
+				} else {
+					code -= bound;
+					range -= bound;
+					probs[i] -= probs[i] >> RC_MOVE_BITS;
+					bit = 1;
+				}
+				while (range < RC_TOP) {
+					range = (range * 256) >>> 0;
+					code = (code * 256 + next()) >>> 0;
+				}
+				return bit;
+			}
+		};
+	}
+
+	// Skill level values 0-6 as a 3-bit tree, in the context of the previous one.
+	const levelModel = () => new Array(8 * 8).fill(1024);
+	function decodeLevels(bytes, count) {
+		const rc = rangeDecoder(bytes);
+		const probs = levelModel();
+		const levels = [];
+		let previous = 6;
+		for (let i = 0; i < count; i += 1) {
+			let node = 1;
+			for (let b = 0; b < 3; b += 1) node = node * 2 + rc.decodeBit(probs, previous * 8 + node);
+			const value = node - 8;
+			if (value > 6) throw new Error('Invalid skill level');
+			levels.push(value);
+			previous = value;
+		}
+		return levels;
+	}
+
 	const bitsFor = (n) => (n <= 1 ? 0 : Math.ceil(Math.log2(n)));
 	const SLOT_COUNT = 10;
-
-	/** typeId -> [slot, position] for implants that fit their slot's bit width. */
-	function implantSlotMapFor(implantSlots) {
-		const map = new Map();
-		for (let slot = 1; slot <= SLOT_COUNT; slot += 1) {
-			const list = implantSlots?.lists?.[slot] || [];
-			const capacity = 2 ** (implantSlots?.bits?.[slot] || 0);
-			list.forEach((typeId, position) => {
-				if (position < capacity && !map.has(typeId)) map.set(typeId, [slot, position]);
-			});
-		}
-		return map;
-	}
 
 	const LOCATION_KIND = { label: 0, station: 1, structure: 2 };
 	// NPC station IDs start at 60,000,000; storing the offset saves 2 bytes each.
@@ -771,15 +851,6 @@ const ShareSnapshotCodec = (() => {
 	const MAX_QUEUE = 25;
 	const MAX_CLONES = 25;
 	const MAX_IMPLANTS = 20;
-
-	function writeUint(out, value) {
-		let n = Math.max(0, Math.floor(Number(value) || 0));
-		while (n >= 0x80) {
-			out.push((n % 0x80) | 0x80);
-			n = Math.floor(n / 0x80);
-		}
-		out.push(n);
-	}
 
 	function readUint(state) {
 		let result = 0;
@@ -796,12 +867,6 @@ const ShareSnapshotCodec = (() => {
 
 	const zigzag = (n) => (n >= 0 ? n * 2 : -n * 2 - 1);
 	const unzigzag = (n) => (n % 2 === 0 ? n / 2 : -(n + 1) / 2);
-
-	function writeText(out, text) {
-		const bytes = new TextEncoder().encode(String(text || ''));
-		writeUint(out, bytes.length);
-		for (const b of bytes) out.push(b);
-	}
 
 	function readText(state) {
 		const length = readUint(state);
@@ -820,6 +885,215 @@ const ShareSnapshotCodec = (() => {
 	}
 
 	/**
+	 * Format 4 stream: everything after the version byte is a single range-coded
+	 * stream. Small adaptive models (named, created on first use, identical on
+	 * both sides) learn what repeats within one share, such as V after V, queue
+	 * rows that land exactly on their predicted time, or implant sets shared
+	 * between clones. Numbers with a known range cost exactly log2(range) bits.
+	 */
+	const FREQ_LIMIT = 1 << 16;
+	const MAX_BIT_LENGTH = 53;
+
+	function adaptiveModels() {
+		const models = new Map();
+		return (name, size) => {
+			let model = models.get(name);
+			if (!model) {
+				// Every symbol starts at 1 and gains 3 per use, so models adapt within one share.
+				model = { counts: new Array(size).fill(1), total: size };
+				models.set(name, model);
+			}
+			return model;
+		};
+	}
+
+	function bump(model, symbol) {
+		model.counts[symbol] += 3;
+		model.total += 3;
+		if (model.total > FREQ_LIMIT) {
+			model.total = 0;
+			for (let i = 0; i < model.counts.length; i += 1) {
+				model.counts[i] = (model.counts[i] + 1) >> 1;
+				model.total += model.counts[i];
+			}
+		}
+	}
+
+	function bitLength(value) {
+		let length = 0;
+		for (let n = value; n >= 1; n = Math.floor(n / 2)) length += 1;
+		return length;
+	}
+
+	function streamEncoder() {
+		const rc = rangeEncoder();
+		const model = adaptiveModels();
+		const stream = {
+			symbol(name, size, value) {
+				const m = model(name, size);
+				let start = 0;
+				for (let i = 0; i < value; i += 1) start += m.counts[i];
+				rc.encodeFreq(start, m.counts[value], m.total);
+				bump(m, value);
+			},
+			bit(name, value) {
+				stream.symbol(name, 2, value ? 1 : 0);
+			},
+			uniform(value, count) {
+				if (count <= 1) return;
+				if (count <= FREQ_LIMIT) {
+					rc.encodeFreq(value, 1, count);
+					return;
+				}
+				rc.encodeFreq(value % FREQ_LIMIT, 1, FREQ_LIMIT);
+				stream.uniform(Math.floor(value / FREQ_LIMIT), Math.ceil(count / FREQ_LIMIT));
+			},
+			// Unbounded whole number: its bit length (adaptive), then the bits below the top one.
+			uint(name, value) {
+				const n = Math.max(0, Math.floor(Number(value) || 0));
+				const length = Math.min(bitLength(n), MAX_BIT_LENGTH);
+				stream.symbol(name, MAX_BIT_LENGTH + 1, length);
+				if (length > 1) stream.uniform(n - 2 ** (length - 1), 2 ** (length - 1));
+			},
+			// Whole number that is usually 0 or tiny: its bit length in unary
+			// (adaptive), then the bits below the top one.
+			small(name, value) {
+				const n = Math.max(0, Math.floor(Number(value) || 0));
+				const length = bitLength(n);
+				for (let k = 0; k < length; k += 1) stream.bit(`${name}${k}`, true);
+				if (length < MAX_BIT_LENGTH) stream.bit(`${name}${length}`, false);
+				if (length > 1) stream.uniform(n - 2 ** (length - 1), 2 ** (length - 1));
+			},
+			text(name, value, maxBytes) {
+				const bytes = new TextEncoder().encode(String(value || ''));
+				// Callers limit their text well below this; never cut it silently.
+				if (bytes.length > maxBytes) throw new Error('Share text is too long');
+				stream.uint(name, bytes.length);
+				for (const b of bytes) stream.uniform(b, 256);
+			},
+			finish: () => rc.finish()
+		};
+		return stream;
+	}
+
+	function streamDecoder(bytes) {
+		const rc = rangeDecoder(bytes);
+		const model = adaptiveModels();
+		const stream = {
+			symbol(name, size) {
+				const m = model(name, size);
+				const target = rc.getFreq(m.total);
+				let start = 0;
+				let symbol = 0;
+				while (start + m.counts[symbol] <= target) {
+					start += m.counts[symbol];
+					symbol += 1;
+				}
+				rc.decodeFreq(start, m.counts[symbol], m.total);
+				bump(m, symbol);
+				return symbol;
+			},
+			bit: (name) => stream.symbol(name, 2) === 1,
+			uniform(count) {
+				if (count <= 1) return 0;
+				if (count <= FREQ_LIMIT) {
+					const value = rc.getFreq(count);
+					rc.decodeFreq(value, 1, count);
+					return value;
+				}
+				const low = stream.uniform(FREQ_LIMIT);
+				return stream.uniform(Math.ceil(count / FREQ_LIMIT)) * FREQ_LIMIT + low;
+			},
+			uint(name) {
+				const length = stream.symbol(name, MAX_BIT_LENGTH + 1);
+				if (length <= 1) return length;
+				return 2 ** (length - 1) + stream.uniform(2 ** (length - 1));
+			},
+			small(name) {
+				let length = 0;
+				while (length < MAX_BIT_LENGTH && stream.bit(`${name}${length}`)) length += 1;
+				if (length <= 1) return length;
+				return 2 ** (length - 1) + stream.uniform(2 ** (length - 1));
+			},
+			text(name, maxBytes) {
+				const length = stream.uint(name);
+				if (length > maxBytes) throw new Error('Invalid share text');
+				const out = new Uint8Array(length);
+				for (let i = 0; i < length; i += 1) out[i] = stream.uniform(256);
+				return new TextDecoder('utf-8', { fatal: true }).decode(out);
+			}
+		};
+		return stream;
+	}
+
+	/**
+	 * 12-bit check of the rank and training attributes of every queued skill,
+	 * as the bundled skill data has them.
+	 */
+	const SKILL_CHECK_RANGE = 4096;
+	function skillDataCheck(rows, skillInfo) {
+		let hash = 0x811c9dc5;
+		for (const row of rows) {
+			const info = typeof skillInfo === 'function' ? skillInfo(Number(row.type_id)) : null;
+			for (const value of [row.type_id, info?.rank, info?.primary, info?.secondary]) {
+				hash = Math.imul(hash ^ (Number(value) || 0), 0x01000193) >>> 0;
+			}
+		}
+		return hash % SKILL_CHECK_RANGE;
+	}
+
+	const ATTRIBUTE_MIN = 10;
+	const ATTRIBUTE_SPAN = 32;
+	const MAX_TEXT = 1000;
+
+	/** Format 4: the implant lists as long as they were in `version`, or null. */
+	function implantListsFor(implantSlots, version) {
+		const lengths = implantSlots?.versions?.[version];
+		if (!lengths) return null;
+		return implantSlots.lists.map((list, slot) => list.slice(0, lengths[slot] || 0));
+	}
+
+	/**
+	 * Implants a clone has not used yet in this slot, closest type ID to the
+	 * previous slot's implant first: implants of one set sit next to each
+	 * other in type ID, so the next one of a set is usually first or second.
+	 */
+	function implantCandidates(list, seen, previousId) {
+		const unseen = list.filter((id) => !seen.includes(id));
+		if (previousId > 0) unseen.sort((a, b) => Math.abs(a - previousId) - Math.abs(b - previousId) || a - b);
+		return unseen;
+	}
+
+	// A position that is usually small: its bit length in unary (adaptive), then
+	// the bits below the top one.
+	function encodeRank(s, name, rank, count) {
+		const length = bitLength(rank);
+		const maxLength = bitLength(count - 1);
+		for (let k = 0; k < length; k += 1) s.bit(`${name}${k}`, true);
+		if (length < maxLength) s.bit(`${name}${length}`, false);
+		if (length > 1) s.uniform(rank - 2 ** (length - 1), Math.min(2 ** (length - 1), count - 2 ** (length - 1)));
+	}
+
+	function decodeRank(s, name, count) {
+		const maxLength = bitLength(count - 1);
+		let length = 0;
+		while (length < maxLength && s.bit(`${name}${length}`)) length += 1;
+		if (length <= 1) return length;
+		const base = 2 ** (length - 1);
+		if (base >= count) throw new Error('Invalid share data');
+		return base + s.uniform(Math.min(base, count - base));
+	}
+
+	// Cut by whole characters, never through the middle of an emoji.
+	const firstCharacters = (text, count) => Array.from(String(text || '')).slice(0, count).join('');
+
+	function moveToFront(list, value) {
+		const i = list.indexOf(value);
+		if (i >= 0) list.splice(i, 1);
+		list.unshift(value);
+	}
+
+	/**
 	 * @param {object} snapshot
 	 *   { snapshotUnix, totalSP?, balanceCents?, skills?: [{type_id, level}],
 	 *     queue?: [{type_id, level, training_start?, training_end?}] (absolute unix),
@@ -828,9 +1102,7 @@ const ShareSnapshotCodec = (() => {
 	 *   A section is included when its key is present (not undefined).
 	 */
 	function encode(snapshot, skillIndex, skillInfo = null, implantSlots = null) {
-		const out = [VERSION];
-		const implantSlotMap = implantSlotMapFor(implantSlots);
-		writeUint(out, snapshot.characterId);
+		const s = streamEncoder();
 		const indexOf = skillIndexMap(skillIndex);
 		let flags = 0;
 		if (snapshot.skills !== undefined) flags |= FLAGS.skills;
@@ -853,13 +1125,22 @@ const ShareSnapshotCodec = (() => {
 			? snapshot.attributes
 			: null;
 		if (attributes) flags |= FLAGS.attributes;
-		writeUint(out, flags);
-		writeUint(out, Math.max(0, Number(snapshot.snapshotUnix) - TIME_BASE));
-		if (attributes) out.push(...attributes);
-		let known = new Array(skillIndex.length).fill(null);
-		if (flags & FLAGS.totalSP) writeUint(out, snapshot.totalSP);
-		if (flags & FLAGS.balance) writeUint(out, snapshot.balanceCents);
+		s.uniform(Math.max(0, Math.floor(Number(snapshot.characterId) || 0)) % 2 ** 32, 2 ** 32);
+		s.uniform(flags, 128);
+		s.uint('time', Math.max(0, Number(snapshot.snapshotUnix) - TIME_BASE));
+		if (attributes) {
+			for (const value of attributes) {
+				const offset = value - ATTRIBUTE_MIN;
+				const inSpan = offset >= 0 && offset < ATTRIBUTE_SPAN;
+				s.uniform(inSpan ? offset : ATTRIBUTE_SPAN, ATTRIBUTE_SPAN + 1);
+				if (!inSpan) s.uniform(value, 256);
+			}
+		}
+		if (flags & FLAGS.totalSP) s.uint('sp', snapshot.totalSP);
+		if (flags & FLAGS.balance) s.uint('balance', snapshot.balanceCents);
 
+		let known = new Array(skillIndex.length).fill(null);
+		let used = 0;
 		if (flags & FLAGS.skills) {
 			const levels = new Array(skillIndex.length).fill(0);
 			const extras = new Map();
@@ -875,112 +1156,124 @@ const ShareSnapshotCodec = (() => {
 				}
 			}
 			// Trailing never-injected skills cost nothing.
-			let used = levels.length;
+			used = levels.length;
 			while (used > 0 && levels[used - 1] === 0) used -= 1;
-			writeUint(out, used);
-			// One byte per skill: wasteful raw, but byte-aligned runs compress far
-			// better than packed bits once the whole stream is deflated.
-			for (let i = 0; i < used; i += 1) out.push(levels[i]);
+			s.uint('skills', used);
+			let previous = 6;
+			for (let i = 0; i < used; i += 1) {
+				s.symbol(`level${previous}`, 7, levels[i]);
+				previous = levels[i];
+			}
 			known = levels.map((value) => value - 1);
 			const extraRows = [...extras.entries()].sort((a, b) => a[0] - b[0]);
-			writeUint(out, extraRows.length);
+			s.small('extraSkills', extraRows.length);
 			let prev = 0;
 			for (const [typeId, level] of extraRows) {
-				writeUint(out, zigzag(typeId - prev));
-				out.push(level);
+				s.uint('extraSkill', typeId - prev);
+				s.uniform(level, 6);
 				prev = typeId;
 			}
 		}
 
 		if (flags & FLAGS.queue) {
 			const rows = queueRows;
-			writeUint(out, skillIndex.length);
-			writeUint(out, rows.length);
-			const surprises = [];
-			const rowBytes = [];
-			rows.forEach((row, rowIndex) => {
+			// Row positions depend on the list length, so a longer list in a
+			// newer viewer must not change them: store how long it was.
+			s.small('listLength', skillIndex.length - used);
+			s.uniform(rows.length, MAX_QUEUE + 1);
+			let previous = -1;
+			for (const row of rows) {
 				const typeId = Number(row.type_id);
 				const level = Math.max(0, Math.min(5, Number(row.level) || 0));
-				const candidates = queueCandidates(known);
-				const width = candidates.length + 1 <= 256 ? 1 : 2;
 				const i = indexOf.has(typeId) ? indexOf.get(typeId) : -1;
-				const position = i >= 0 ? candidates.indexOf(i) : -1;
-				if (position < 0) {
-					// Escape: a skill outside the list, or one already at V.
-					writeFixed(rowBytes, candidates.length, width);
-					writeUint(rowBytes, typeId);
-					rowBytes.push(level);
-					if (i >= 0) known[i] = level;
-					return;
+				const canRepeat = previous >= 0 && known[previous] < 5;
+				if (canRepeat) s.bit('queueRepeat', i === previous);
+				if (!(canRepeat && i === previous)) {
+					const candidates = queueCandidates(known).filter((c) => !canRepeat || c !== previous);
+					const position = i >= 0 ? candidates.indexOf(i) : -1;
+					s.uniform(position < 0 ? candidates.length : position, candidates.length + 1);
+					if (position < 0) {
+						// Escape: a skill outside the list, or one already at V.
+						s.uint('queueSkill', typeId);
+						s.uniform(level, 6);
+						if (i >= 0) known[i] = level;
+						previous = -1;
+						continue;
+					}
 				}
-				writeFixed(rowBytes, position, width);
 				const expected = known[i] === null ? 1 : known[i] + 1;
-				if (level !== expected) surprises.push([rowIndex, level]);
+				s.bit('queueLevel', level === expected);
+				if (level !== expected) s.uniform(level, 6);
 				known[i] = level;
-			});
-			// Rows whose level is not "one above the current level" come first,
-			// so the decoder can track levels while reading the rows.
-			writeUint(out, surprises.length);
-			for (const [rowIndex, level] of surprises) {
-				writeUint(out, rowIndex);
-				out.push(level);
+				previous = i;
 			}
-			for (const b of rowBytes) out.push(b);
+			// Predicted durations come from the bundled skill data. If a skill's
+			// rank changes before the link is opened, refuse to show wrong times.
+			if (attributes) s.uniform(skillDataCheck(rows, skillInfo), SKILL_CHECK_RANGE);
 			const firstStart = rows.length ? Math.max(0, Number(rows[0].training_start) || 0) : 0;
-			// Stored relative to the snapshot time (0 = no start).
-			writeUint(out, firstStart > 0 ? zigzag(Number(snapshot.snapshotUnix) - firstStart) + 1 : 0);
+			s.bit('queueStarted', firstStart > 0);
+			if (firstStart > 0) s.uint('queueStart', zigzag(Number(snapshot.snapshotUnix) - firstStart));
 			let boundary = firstStart;
 			for (const row of rows) {
 				const end = Math.max(0, Number(row.training_end) || 0);
-				if (end > 0) {
-					const predicted = boundary > 0 && attributes
-						? predictDuration(Number(row.type_id), Number(row.level) || 0, attributes, skillInfo) || 0
-						: 0;
-					writeUint(out, zigzag(end - boundary - predicted) + 1);
-					boundary = end;
-				} else {
-					writeUint(out, 0);
-				}
+				s.bit('queueEnds', end > 0);
+				if (end === 0) continue;
+				const predicted = boundary > 0 && attributes
+					? predictDuration(Number(row.type_id), Number(row.level) || 0, attributes, skillInfo) || 0
+					: 0;
+				const correction = end - boundary - predicted;
+				s.bit('queueExact', correction === 0);
+				if (correction !== 0) s.uint('queueCorrection', zigzag(correction));
+				boundary = end;
 			}
 		}
 
 		if (flags & FLAGS.clones) {
 			const clones = snapshot.clones.slice(0, MAX_CLONES);
-			const locations = [];
-			const locationKeys = new Map();
-			const cloneLocation = clones.map((clone) => {
+			const implantVersion = (implantSlots?.versions?.length || 0) - 1;
+			const lists = implantListsFor(implantSlots, implantVersion);
+			const slotOf = new Map();
+			lists?.forEach((list, slot) => list.forEach((id) => {
+				if (slot > 0 && !slotOf.has(id)) slotOf.set(id, slot);
+			}));
+			const cloneLocationKeys = clones.map((clone) => {
 				const id = Number(clone.locationId) || 0;
 				const type = String(clone.locationType || '').toLowerCase();
-				let loc;
-				if (id >= STATION_ID_BASE && type === 'station') loc = [LOCATION_KIND.station, id];
-				else if (id > 0 && type === 'structure') loc = [LOCATION_KIND.structure, id];
-				else loc = [LOCATION_KIND.label, String(clone.locationLabel || '').slice(0, 200)];
-				const key = loc.join(':');
-				if (!locationKeys.has(key)) {
-					locationKeys.set(key, locations.length);
-					locations.push(loc);
-				}
-				return locationKeys.get(key);
+				if (id >= STATION_ID_BASE && type === 'station') return [LOCATION_KIND.station, id];
+				if (id > 0 && type === 'structure') return [LOCATION_KIND.structure, id];
+				return [LOCATION_KIND.label, firstCharacters(clone.locationLabel, 200)];
 			});
-			writeUint(out, locations.length);
+			// Unique locations, sorted so that station and structure IDs can be
+			// stored as steps from the previous one.
+			const locations = [...new Map(cloneLocationKeys.map((loc) => [loc.join(':'), loc])).values()]
+				.sort((x, y) => x[0] - y[0] || (x[0] === LOCATION_KIND.label ? (x[1] < y[1] ? -1 : 1) : x[1] - y[1]));
+			const locationIndex = new Map(locations.map((loc, i) => [loc.join(':'), i]));
+			s.small('implantVersion', implantVersion + 1);
+			s.small('locations', locations.length);
+			let previousLocation = [0, 0, STATION_ID_BASE, 0];
 			for (const [kind, value] of locations) {
-				out.push(kind);
-				if (kind === LOCATION_KIND.label) writeText(out, value);
-				else if (kind === LOCATION_KIND.station) writeUint(out, value - STATION_ID_BASE);
-				else writeUint(out, value);
+				s.uniform(kind, 3);
+				if (kind === LOCATION_KIND.label) {
+					s.text('locationLabel', value, MAX_TEXT);
+					continue;
+				}
+				s.uint(kind === LOCATION_KIND.station ? 'station' : 'structure', value - previousLocation[kind + 1]);
+				previousLocation[kind + 1] = value;
 			}
-			writeUint(out, clones.length);
-			const bits = bitWriter();
-			const locationBits = bitsFor(locations.length);
-			const lastInSlot = new Array(SLOT_COUNT + 1).fill(null);
-			const names = [];
-			const extras = [];
+			s.uniform(clones.length, MAX_CLONES + 1);
+			const seen = Array.from({ length: SLOT_COUNT + 1 }, () => []);
+			let previousLocationIndex = -1;
 			clones.forEach((clone, index) => {
-				bits.write(cloneLocation[index], locationBits);
-				const name = String(clone.name || '').slice(0, 100);
+				// Clones usually sit in the same place as the one before.
+				const location = locationIndex.get(cloneLocationKeys[index].join(':'));
+				if (index > 0) s.bit('cloneMoved', location !== previousLocationIndex);
+				if (index === 0) s.uniform(location, locations.length);
+				else if (location !== previousLocationIndex) s.uniform(location < previousLocationIndex ? location : location - 1, locations.length - 1);
+				previousLocationIndex = location;
+				const name = firstCharacters(clone.name, 100);
 				const customName = name !== '' && name !== `Jump Clone ${index + 1}`;
-				bits.write(customName ? 1 : 0, 1);
-				if (customName) names.push(name);
+				s.bit('cloneNamed', customName);
+				if (customName) s.text('cloneName', name, MAX_TEXT);
 				const implants = [...new Set((clone.implantTypeIds || [])
 					.map(Number)
 					.filter((id) => Number.isSafeInteger(id) && id > 0))]
@@ -988,40 +1281,244 @@ const ShareSnapshotCodec = (() => {
 				const bySlot = new Array(SLOT_COUNT + 1).fill(null);
 				const extra = [];
 				for (const id of implants) {
-					const hit = implantSlotMap.get(id);
-					if (hit && bySlot[hit[0]] === null) bySlot[hit[0]] = hit[1];
+					const slot = slotOf.get(id);
+					if (slot && bySlot[slot] === null) bySlot[slot] = id;
 					else extra.push(id);
 				}
-				bits.write(extra.length > 0 ? 1 : 0, 1);
-				if (extra.length > 0) extras.push(extra.sort((a, b) => a - b));
+				let filled = 1;
+				let previousId = 0;
+				let previousKind = 0;
+				let previousSeen = -1;
 				for (let slot = 1; slot <= SLOT_COUNT; slot += 1) {
-					const position = bySlot[slot];
-					bits.write(position === null ? 0 : 1, 1);
-					if (position === null) continue;
-					if (lastInSlot[slot] !== null) {
-						const same = lastInSlot[slot] === position;
-						bits.write(same ? 1 : 0, 1);
-						if (same) continue;
+					const id = bySlot[slot];
+					s.bit(`slot${filled}:${previousKind}`, id !== null);
+					filled = id !== null ? 1 : 0;
+					if (id === null) continue;
+					// An implant this slot already had in an earlier clone is picked
+					// from those (most recent first); a clone copying an earlier one
+					// tends to pick the same place in every slot.
+					const seenAt = seen[slot].indexOf(id);
+					if (seen[slot].length > 0) s.bit(`implantSeen${previousKind}`, seenAt >= 0);
+					if (seenAt >= 0) {
+						const count = seen[slot].length;
+						if (previousSeen >= 0 && previousSeen < count) {
+							s.bit('implantSameSeen', seenAt === previousSeen);
+							if (seenAt !== previousSeen) s.uniform(seenAt < previousSeen ? seenAt : seenAt - 1, count - 1);
+						} else {
+							s.uniform(seenAt, count);
+						}
+					} else {
+						const candidates = implantCandidates(lists[slot], seen[slot], previousId);
+						const rank = candidates.indexOf(id);
+						if (previousId > 0) encodeRank(s, 'implantRank', rank, candidates.length);
+						else s.uniform(rank, candidates.length);
 					}
-					bits.write(position, implantSlots.bits[slot]);
-					lastInSlot[slot] = position;
+					previousSeen = seenAt;
+					previousKind = seenAt >= 0 ? 1 : 2;
+					previousId = id;
+					moveToFront(seen[slot], id);
+				}
+				// Implants not in the slot lists are kept as raw type IDs.
+				s.bit('cloneHasExtras', extra.length > 0);
+				if (extra.length > 0) {
+					extra.sort((x, y) => x - y);
+					s.uint('cloneExtras', extra.length);
+					for (const id of extra) s.uint('cloneExtra', id);
 				}
 			});
-			for (const b of bits.finish()) out.push(b);
-			for (const name of names) writeText(out, name);
-			for (const extra of extras) {
-				writeUint(out, extra.length);
-				for (const id of extra) writeUint(out, id);
-			}
 		}
 
-		if (flags & FLAGS.notes) writeText(out, snapshot.notes);
-		return Uint8Array.from(out);
+		if (flags & FLAGS.notes) s.text('notes', snapshot.notes, 1 << 20);
+		return Uint8Array.from([VERSION, ...s.finish()]);
+	}
+
+	function decodeStream(bytes, skillIndex, skillInfo, implantSlots) {
+		const s = streamDecoder(bytes.subarray(1));
+		const characterId = s.uniform(2 ** 32);
+		const flags = s.uniform(128);
+		const result = { characterId, snapshotUnix: s.uint('time') + TIME_BASE };
+		let attributes = null;
+		if (flags & FLAGS.attributes) {
+			attributes = [];
+			for (let i = 0; i < 5; i += 1) {
+				const offset = s.uniform(ATTRIBUTE_SPAN + 1);
+				attributes.push(offset < ATTRIBUTE_SPAN ? offset + ATTRIBUTE_MIN : s.uniform(256));
+			}
+			result.attributes = attributes;
+		}
+		if (flags & FLAGS.totalSP) result.totalSP = s.uint('sp');
+		if (flags & FLAGS.balance) result.balanceCents = s.uint('balance');
+
+		let known = new Array(skillIndex.length).fill(null);
+		let used = 0;
+		if (flags & FLAGS.skills) {
+			used = s.uint('skills');
+			if (used > skillIndex.length) throw new Error('Share needs a newer skill list');
+			const skills = [];
+			let previous = 6;
+			for (let i = 0; i < used; i += 1) {
+				const value = s.symbol(`level${previous}`, 7);
+				if (value > 0) skills.push({ type_id: skillIndex[i], level: value - 1 });
+				known[i] = value - 1;
+				previous = value;
+			}
+			known = known.map((value, i) => (i < used ? value : -1));
+			const extraCount = s.small('extraSkills');
+			if (extraCount > skillIndex.length) throw new Error('Invalid extra skill');
+			let prev = 0;
+			for (let i = 0; i < extraCount; i += 1) {
+				prev += s.uint('extraSkill');
+				skills.push({ type_id: prev, level: s.uniform(6) });
+			}
+			result.skills = skills;
+		}
+
+		if (flags & FLAGS.queue) {
+			const listLength = used + s.small('listLength');
+			if (listLength > skillIndex.length) throw new Error('Share needs a newer skill list');
+			known = known.slice(0, listLength);
+			const count = s.uniform(MAX_QUEUE + 1);
+			const queue = [];
+			let previous = -1;
+			for (let r = 0; r < count; r += 1) {
+				const canRepeat = previous >= 0 && known[previous] < 5;
+				let i = previous;
+				if (!(canRepeat && s.bit('queueRepeat'))) {
+					const candidates = queueCandidates(known).filter((c) => !canRepeat || c !== previous);
+					const position = s.uniform(candidates.length + 1);
+					if (position === candidates.length) {
+						const typeId = s.uint('queueSkill');
+						const level = s.uniform(6);
+						if (typeId <= 0) throw new Error('Invalid queue row');
+						const k = skillIndex.indexOf(typeId);
+						if (k >= 0 && k < listLength) known[k] = level;
+						queue.push({ type_id: typeId, level });
+						previous = -1;
+						continue;
+					}
+					i = candidates[position];
+				}
+				const expected = known[i] === null ? 1 : known[i] + 1;
+				const level = s.bit('queueLevel') ? expected : s.uniform(6);
+				if (level > 5) throw new Error('Invalid queue row');
+				known[i] = level;
+				queue.push({ type_id: skillIndex[i], level });
+				previous = i;
+			}
+			if (attributes && (typeof skillInfo !== 'function' || queue.some((row) => !(Number(skillInfo(row.type_id)?.rank) > 0)))) {
+				throw new Error('Skill data needed to read this share is unavailable');
+			}
+			if (attributes && s.uniform(SKILL_CHECK_RANGE) !== skillDataCheck(queue, skillInfo)) {
+				throw new Error('Skill data changed since this share was made');
+			}
+			const firstStart = s.bit('queueStarted') ? result.snapshotUnix - unzigzag(s.uint('queueStart')) : 0;
+			let boundary = firstStart;
+			for (const row of queue) {
+				// Each row starts where the previous one ended, like the live queue.
+				if (boundary > 0) row.training_start = boundary;
+				// Always present (0 = unknown, e.g. a paused queue), so a queue row
+				// can never be mistaken for a trained skill.
+				row.training_end = 0;
+				if (!s.bit('queueEnds')) continue;
+				let predicted = 0;
+				if (boundary > 0 && attributes) {
+					predicted = predictDuration(row.type_id, row.level, attributes, skillInfo);
+					if (predicted === null) throw new Error('Skill data needed to read this share is unavailable');
+				}
+				boundary += predicted + (s.bit('queueExact') ? 0 : unzigzag(s.uint('queueCorrection')));
+				row.training_end = boundary;
+			}
+			result.queue = queue;
+		}
+
+		if (flags & FLAGS.clones) {
+			const implantVersion = s.small('implantVersion') - 1;
+			const lists = implantVersion >= 0 ? implantListsFor(implantSlots, implantVersion) : null;
+			if (implantVersion >= 0 && !lists) throw new Error('Share needs a newer implant list');
+			const locationCount = s.small('locations');
+			if (locationCount > MAX_CLONES) throw new Error('Invalid clone location');
+			const locations = [];
+			const previousLocation = [0, 0, STATION_ID_BASE, 0];
+			for (let i = 0; i < locationCount; i += 1) {
+				const kind = s.uniform(3);
+				if (kind === LOCATION_KIND.label) {
+					locations.push({ locationLabel: s.text('locationLabel', MAX_TEXT) });
+					continue;
+				}
+				const station = kind === LOCATION_KIND.station;
+				const locationId = previousLocation[kind + 1] + s.uint(station ? 'station' : 'structure');
+				previousLocation[kind + 1] = locationId;
+				locations.push({ locationId, locationType: station ? 'station' : 'structure' });
+			}
+			const cloneCount = s.uniform(MAX_CLONES + 1);
+			const seen = Array.from({ length: SLOT_COUNT + 1 }, () => []);
+			const clones = [];
+			let previousLocationIndex = -1;
+			for (let index = 0; index < cloneCount; index += 1) {
+				let locationAt = previousLocationIndex;
+				if (index === 0) locationAt = s.uniform(locations.length);
+				else if (s.bit('cloneMoved')) {
+					const other = s.uniform(locations.length - 1);
+					locationAt = other < previousLocationIndex ? other : other + 1;
+				}
+				const location = locations[locationAt];
+				if (!location) throw new Error('Invalid clone location');
+				previousLocationIndex = locationAt;
+				const name = s.bit('cloneNamed') ? s.text('cloneName', MAX_TEXT) : `Jump Clone ${index + 1}`;
+				const implantTypeIds = [];
+				let filled = 1;
+				let previousId = 0;
+				let previousKind = 0;
+				let previousSeen = -1;
+				for (let slot = 1; slot <= SLOT_COUNT; slot += 1) {
+					filled = s.bit(`slot${filled}:${previousKind}`) ? 1 : 0;
+					if (!filled) continue;
+					if (!lists) throw new Error('Invalid share data');
+					const count = seen[slot].length;
+					const isSeen = count > 0 && s.bit(`implantSeen${previousKind}`);
+					let seenAt = -1;
+					let id;
+					if (isSeen) {
+						if (previousSeen >= 0 && previousSeen < count) {
+							if (s.bit('implantSameSeen')) seenAt = previousSeen;
+							else {
+								const other = s.uniform(count - 1);
+								seenAt = other < previousSeen ? other : other + 1;
+							}
+						} else {
+							seenAt = s.uniform(count);
+						}
+						id = seen[slot][seenAt];
+					} else {
+						const candidates = implantCandidates(lists[slot], seen[slot], previousId);
+						if (candidates.length === 0) throw new Error('Invalid share data');
+						id = candidates[previousId > 0 ? decodeRank(s, 'implantRank', candidates.length) : s.uniform(candidates.length)];
+					}
+					implantTypeIds.push(id);
+					previousSeen = seenAt;
+					previousKind = isSeen ? 1 : 2;
+					previousId = id;
+					moveToFront(seen[slot], id);
+				}
+				if (s.bit('cloneHasExtras')) {
+					const extraCount = s.uint('cloneExtras');
+					if (extraCount > MAX_IMPLANTS) throw new Error('Too many implants');
+					for (let j = 0; j < extraCount; j += 1) implantTypeIds.push(s.uint('cloneExtra'));
+				}
+				clones.push({ name, ...location, implantTypeIds });
+			}
+			result.clones = clones;
+		}
+
+		if (flags & FLAGS.notes) result.notes = s.text('notes', 1 << 20);
+		return result;
 	}
 
 	function decode(bytes, skillIndex, skillInfo = null, implantSlots = null) {
+		if (bytes[0] === VERSION) return decodeStream(bytes, skillIndex, skillInfo, implantSlots);
 		const state = { bytes, pos: 0 };
-		if (readUint(state) !== VERSION) throw new Error('Unsupported share format');
+		const version = readUint(state);
+		if (version !== 3 && version !== 2) throw new Error('Unsupported share format');
 		const characterId = readUint(state);
 		const flags = readUint(state);
 		const result = { characterId, snapshotUnix: readUint(state) + TIME_BASE };
@@ -1040,13 +1537,22 @@ const ShareSnapshotCodec = (() => {
 			const used = readUint(state);
 			if (used > skillIndex.length) throw new Error('Share needs a newer skill list');
 			const skills = [];
-			if (state.pos + used > bytes.length) throw new Error('Truncated share skills');
-			for (let i = 0; i < used; i += 1) {
-				const value = bytes[state.pos++];
-				if (value > 6) throw new Error('Invalid skill level');
-				if (value > 0) skills.push({ type_id: skillIndex[i], level: value - 1 });
+			let levels;
+			if (version === 2) {
+				if (state.pos + used > bytes.length) throw new Error('Truncated share skills');
+				levels = Array.from(bytes.subarray(state.pos, state.pos + used));
+				state.pos += used;
+				if (levels.some((value) => value > 6)) throw new Error('Invalid skill level');
+			} else {
+				const codedLength = readUint(state);
+				if (state.pos + codedLength > bytes.length) throw new Error('Truncated share skills');
+				levels = decodeLevels(bytes.subarray(state.pos, state.pos + codedLength), used);
+				state.pos += codedLength;
 			}
-			known = known.map((_, i) => (i < used ? bytes[state.pos - used + i] - 1 : -1));
+			levels.forEach((value, i) => {
+				if (value > 0) skills.push({ type_id: skillIndex[i], level: value - 1 });
+			});
+			known = known.map((_, i) => (i < used ? levels[i] - 1 : -1));
 			const extraCount = readUint(state);
 			let prev = 0;
 			for (let i = 0; i < extraCount; i += 1) {
@@ -1098,6 +1604,21 @@ const ShareSnapshotCodec = (() => {
 			}
 			const encodedStart = readUint(state);
 			const firstStart = encodedStart > 0 ? result.snapshotUnix - unzigzag(encodedStart - 1) : 0;
+			// Version 2 stored one varint per row instead: 0 = no end, else
+			// zig-zag correction + 1.
+			let flagsPerRow;
+			if (version === 2) {
+				flagsPerRow = queue.map(() => {
+					const value = readUint(state);
+					return { hasEnd: value > 0, exact: false, correction: value > 0 ? unzigzag(value - 1) : 0 };
+				});
+			} else {
+				const timeBits = bitReader(state);
+				flagsPerRow = queue.map(() => {
+					const hasEnd = timeBits.read(1) === 1;
+					return { hasEnd, exact: hasEnd && timeBits.read(1) === 1 };
+				});
+			}
 			let boundary = firstStart;
 			queue.forEach((row, index) => {
 				// Each row starts where the previous one ended, like the live queue.
@@ -1105,16 +1626,16 @@ const ShareSnapshotCodec = (() => {
 				// Always present (0 = unknown, e.g. a paused queue), so a queue row
 				// can never be mistaken for a trained skill.
 				row.training_end = 0;
-				const encodedEnd = readUint(state);
-				if (encodedEnd > 0) {
-					let predicted = 0;
-					if (boundary > 0 && attributes) {
-						predicted = predictDuration(row.type_id, row.level, attributes, skillInfo);
-						if (predicted === null) throw new Error('Skill data needed to read this share is unavailable');
-					}
-					boundary += predicted + unzigzag(encodedEnd - 1);
-					row.training_end = boundary;
+				const { hasEnd, exact, correction } = flagsPerRow[index];
+				if (!hasEnd) return;
+				let predicted = 0;
+				if (boundary > 0 && attributes) {
+					predicted = predictDuration(row.type_id, row.level, attributes, skillInfo);
+					if (predicted === null) throw new Error('Skill data needed to read this share is unavailable');
 				}
+				if (version === 2) boundary += predicted + correction;
+				else boundary += predicted + (exact ? 0 : unzigzag(readUint(state)));
+				row.training_end = boundary;
 			});
 			result.queue = queue;
 		}

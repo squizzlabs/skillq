@@ -1,15 +1,21 @@
 /**
- * Frozen per-slot implant lists used by compact (v2) share links. A jump
- * clone stores, for each filled slot, the implant's position in that slot's
- * list using a fixed number of bits (`bits`), instead of a full type ID.
+ * Frozen per-slot implant lists used by compact share links. A jump clone
+ * refers to an implant by its place in its slot's list instead of a full type
+ * ID.
  *
  * APPEND ONLY. Never reorder or remove entries, and never change `bits`:
  * existing share links refer to implants by these positions. New implants go
- * at the end of their slot's list. Implants past a slot's capacity
- * (2 ** bits) or missing from the lists still work, they are just stored the
- * long way.
+ * at the end of their slot's list, and then a new row goes at the end of
+ * `versions` holding every list's new length. Format 4 links record which
+ * version they were made with, so a list that grew later reads them the same.
+ * Implants missing from the lists still work, they are just stored the long
+ * way.
  */
 const SHARE_IMPLANT_SLOTS = Object.freeze({
+	// List lengths per version (index 0 unused, then slots 1-10).
+	versions: Object.freeze([
+		Object.freeze([0, 62, 61, 63, 62, 60, 171, 99, 93, 92, 84])
+	]),
 	bits: Object.freeze([0, 6, 6, 6, 6, 6, 8, 7, 7, 7, 7]),
 	lists: Object.freeze([
 		Object.freeze([]),
