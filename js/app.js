@@ -62,8 +62,8 @@ const SHARE_SECTION_KEYS = {
 	jumpClones: 'jumpClones',
 	notes: 'notes'
 };
-let githubhash = "6a9c220";
-const staticCacheHash = window.location.hostname === 'localhost' ? Date.now() : '6a9c220';
+let githubhash = "e0bc56f";
+const staticCacheHash = window.location.hostname === 'localhost' ? Date.now() : 'e0bc56f';
 let layoutMode = 'restricted';
 let themeMode = 'dark';
 
