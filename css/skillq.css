@@ -515,6 +515,7 @@ vertical-align: top;
 
 /* ── Skill controls ── */
 .sq-skill-controls { display: flex; gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+.sq-skill-level-toggle { width: 7.5em; flex-shrink: 0; justify-content: center; text-align: center; }
 .sq-queue__header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
 .sq-queue__header .sq-section-title { margin-bottom: 0.5rem; }
 .sq-queue__controls { display: flex; justify-content: flex-end; margin-bottom: 0.5rem; }
