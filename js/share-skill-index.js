@@ -1,5 +1,6 @@
 /**
- * Frozen list of skill type IDs used by compact (v2) share links.
+ * Frozen list of skill type IDs used by compact share links.
+ * The SDE updater appends missing IDs from data/types.json automatically.
  *
  * A v2 share stores one 3-bit level per entry of this list instead of
  * writing out every skill's type ID, which is what keeps links short.

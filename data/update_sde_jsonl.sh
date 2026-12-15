@@ -24,6 +24,7 @@ require_cmd curl
 require_cmd unzip
 require_cmd mktemp
 require_cmd jq
+require_cmd node
 
 tmp_dir="$(mktemp -d)"
 echo "Using temporary directory: ${tmp_dir}"
@@ -227,6 +228,10 @@ jq -cs '
   )
   | with_entries(.value |= with_entries(.value |= (to_entries | map({typeID: (.key | tonumber), requiredSkillLevel: .value}))))
 ' "${certificates_jsonl}" > "${MASTERIES_OUTPUT_FILE}"
+
+if [[ "${is_current}" -eq 0 ]]; then
+  node "${SCRIPT_DIR}/update_share_skill_index.cjs"
+fi
 
 mv "${remote_latest_file}" "${LOCAL_LATEST_FILE}"
 echo "SDE import complete. Updated ${LOCAL_LATEST_FILE}."
